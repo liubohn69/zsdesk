@@ -883,7 +883,7 @@ fn visual_probe(state:&Watch){
     let Some(levels)=snap["levels"].as_array()else{return;};
     if levels.is_empty(){return;}
     let _=write(&output.join(format!("{probe}.json")),&snap);
-    let path:&[&str]=match probe{"visual-new"=>&["新建"],"visual-seven"|"visual-legacy"=>&["7-zip"],"visual-deep"=>&["7-zip","crc"],
+    let path:&[&str]=match probe{"visual-new"=>&["新建"],"visual-create-folder"=>&["新建文件夹"],"visual-reveal"=>&["打开所在文件夹"],"visual-seven"|"visual-legacy"=>&["7-zip"],"visual-deep"=>&["7-zip","crc"],
         "visual-archive"=>&["7-zip","one.7z"],"visual-more"=>&["显示更多选项"],
         "visual-more-zip"=>&["显示更多选项","7-zip"],"visual-more-archive"=>&["显示更多选项","7-zip","sevenzip","two.7z"],
         "visual-openwith"=>&["打开方式"],_=>&[]};
@@ -893,6 +893,7 @@ fn visual_probe(state:&Watch){
     let lvl=&levels[depth];
     let Some(rows)=lvl["rows"].as_array()else{return;};
     let Some(row)=rows.iter().find(|row|row["enabled"]==true&&row["height"].as_f64().unwrap_or(0.)>0.&&
+        (probe != "visual-new" || row["submenu"] == true) &&
         row["label"].as_str().is_some_and(|v|v.to_lowercase().contains(path[depth])))else{return;};
     let Some(bounds)=lvl["bounds"].as_array()else{return;};
     let (Some(x),Some(y),Some(row_y),Some(height))=(bounds[0].as_i64(),bounds[1].as_i64(),row["y"].as_f64(),row["height"].as_f64())else{return;};
@@ -965,6 +966,9 @@ fn windows10_full_menu_can_reuse_its_loaded_renderer(){
 
 fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_report_available:bool)->Result<bool>{
     let _language=request.english.map(zsdesk_core::i18n::Scope::english);
+    // A fresh worker defaults to light and a parked worker may have served
+    // a different window. Apply this request before creating any Shell HWND.
+    let dark = zsdesk_windows::theme::configure_color_scheme(request.options.color_scheme);
     let setup=Instant::now();let worker_started=monotonic_us();
     let mut state=Box::new(Worker{status:Status{token:request.token.clone(),pid:std::process::id(),window:0,phase:"starting".into(),validation:0,before_invoke:false,outcome:None,error:None,error_hresult:None,error_phase:None,bind_microseconds:0,populate_microseconds:0,
         reusable:false,layout:None,layout_sort_changed:false,created:Vec::new(),catalog:Vec::new(),timing:MenuTimings{worker_thread:unsafe{windows::Win32::System::Threading::GetCurrentThreadId()},fault_report_available,com_microseconds:com_us,..Default::default()},native_menu:serde_json::Value::Null,
@@ -987,6 +991,8 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     ensure!(owner_alive(&state.request),"菜单所属窗口已关闭");
     let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,owner,None,Some(instance),Some((&*watch as*const Watch).cast()))}.context("create menu owner window")?;
     struct Window(HWND);impl Drop for Window{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}let owned_window=Window(window);
+    zsdesk_windows::theme::allow_dark_for_window(window, dark);
+    zsdesk_windows::theme::set_dark_frame(window, dark);
     state.status.window=window.0 as isize;unsafe{SetTimer(Some(window),1,15,None);}
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
     let result=(||->Result<MenuOutcome>{
@@ -1033,6 +1039,9 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
                 Some("more")=>{},
                 Some("new-folder") if request.mode==Mode::Background && request.folder.is_some()=>{
                     state.allow(true)?;
+                    if request.view_context.is_some() && request.file_actions {
+                        return Ok(MenuOutcome::NewFolder);
+                    }
                     let path=request.folder.as_ref().unwrap();
                     let folder=zsdesk_windows::desktop::folder_for_path(path)?;
                     let menu=ShellMenu::for_folder_background(window,&folder)?;
@@ -1074,9 +1083,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         // duplicate folder view is unnecessary and can time out in large directories.
         let direct_classic = !is_background && request.mode == Mode::More
             && (!effective_options.modern && !effective_options.drawn || classic_gesture);
-        let classic_selection=(legacy_shell || result_selection || direct_classic)
+        let legacy_direct = legacy_shell && (!effective_options.drawn || request.mode != Mode::More);
+        let classic_selection=(legacy_direct || result_selection || direct_classic)
             &&!request.pidls.is_empty()&&!is_background;
-        let compact_selection=if classic_selection {None}else{background_view::compact_selection(window,&request,&effective_options)?};
+        // The public compact page binds directly to the absolute selection.
+        // On Windows 10 it also avoids building every legacy extension before
+        // first paint. Unsupported namespaces still use their original menu.
+        let compact_selection = if direct_classic || result_selection { None } else {
+            background_view::compact_selection(window, &request, &effective_options)?
+        };
         let background_view=if compact_selection.is_some(){None}
             else if let Some(item)=&background{Some(background_view::BackgroundView::create(item,&request,events)?)}
             else if !request.pidls.is_empty()&&!classic_selection{
@@ -1090,7 +1105,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         let packaged=full_context&&(effective_options.drawn||!effective_options.modern||classic_gesture||matches!(request.mode,Mode::CatalogSelection|Mode::CatalogBackground));
         let menu=if let Some(menu)=compact_selection{menu}else if let Some(host)=&background_view{
             if request.mode==Mode::New{zsdesk_windows::shell::new_menu::for_view(&host.view)?}
-            else if !legacy_shell&&effective_options.drawn&&!classic_gesture&&matches!(request.mode,Mode::More|Mode::Background){
+            else if effective_options.drawn&&!classic_gesture&&matches!(request.mode,Mode::More|Mode::Background){
                 ShellMenu::for_compact_view(&host.view,&host.browser,window,!is_background,&effective_options)?
             }
             else if packaged&&!legacy_shell{ShellMenu::for_view_with_packages(&host.view,&host.browser,window,!is_background)?}
@@ -1103,6 +1118,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
                 .and_then(|paths|paths.into_iter().map(|path|zsdesk_windows::shell::pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(path))).collect::<Option<Vec<_>>>());
             ShellMenu::for_items(window,physical.as_deref().unwrap_or(&request.pidls))?
         }else{ShellMenu::for_items(window,&request.pidls)?};
+        if matches!(request.mode, Mode::Background | Mode::New) && request.view_context.is_some()
+            && request.folder.is_some() && request.file_actions {
+            menu.route_new_folders_to_host();
+        }
         menu.set_directory(request.folder.as_deref());
         if let Some(context)=&request.view_context{menu.set_input_context(context.keyboard,context.f10);}
         // Creation selection feedback is optional for generic background
@@ -1121,6 +1140,8 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             state.allow(true)?;menu.invoke_verb(window,verb,false)?;return Ok(MenuOutcome::ShellInvoked);
         }
         menu.populate(request.rename,request.extended)?;
+        let reveal = common::result_location(&request);
+        if reveal { menu.insert_result_location()?; }
         if request.mode==Mode::Background && request.folder.is_some(){menu.expose_new_folder();}
         #[cfg(test)]watch.menu.set(menu.hmenu());
         state.status.populate_microseconds=started.elapsed().as_micros()as u64;
@@ -1185,7 +1206,11 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             else if request.pidls.is_empty(){menu.track_folder_background_with_interceptions(window,point,request.folder.as_deref().unwrap(),0,MenuInterceptions{file_actions,..Default::default()},&mut||state.allow(true))?}
             else if let Some(host)=&background_view{menu.track_selected_in_view_before(window,point,&request.pidls,&host.browser,
                 MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?}
-            else{menu.track_selected_before(window,point,&request.pidls,0,MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?};
+            else{menu.track_selected_before(window,point,&request.pidls,usize::from(reveal),MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?};
+        if reveal && outcome == MenuOutcome::Application(zsdesk_windows::shell::menu::APP_FIRST) {
+            state.allow(true)?;
+            return Ok(MenuOutcome::RevealResult);
+        }
         if outcome == MenuOutcome::CompressZip {
             state.allow(true)?;
             let paths = zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls)?;
@@ -1241,7 +1266,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }
     };
     let host_action=matches!(state.status.outcome,Some(MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
-        MenuOutcome::Explore|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
+        MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
     if state.status.before_invoke&&!host_action{
         // Property sheets and similar command UI appear asynchronously; let
         // them become visible before deciding whether this process is idle.

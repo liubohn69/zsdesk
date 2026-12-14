@@ -36,20 +36,21 @@ impl SelectionKind{
     #[default] Cancelled,
 }
 pub(crate) enum Event{Ready{token:u64,window:isize},UseOriginal{token:u64},Submit{token:u64,outcome:Outcome},Finished{token:u64,result:Result<Outcome,String>}}
-#[derive(Default)]struct Submission{waiting:bool,cancel_requested:bool,confirmed:bool,selected:Option<Outcome>}
+#[derive(Default)]struct Submission{waiting:bool,allow_original:bool,cancel_requested:bool,confirmed:bool,selected:Option<Outcome>}
 impl Submission{
     fn begin(&mut self,outcome:&Outcome)->bool{
         let cancelled=matches!(outcome,Outcome::Cancelled);
         if self.confirmed||(self.waiting&&!cancelled)||(cancelled&&self.cancel_requested){return false;}
         if !cancelled{self.selected=Some(outcome.clone());}
-        self.waiting=true;self.cancel_requested=cancelled;true
+        self.waiting=true;self.allow_original=false;self.cancel_requested=cancelled;true
     }
     fn reply(&mut self,reply:NativeReply)->Option<Outcome>{
         match reply{
             NativeReply::Accepted=>{self.confirmed=true;self.waiting=false;self.selected.take()},
             NativeReply::Cancelled|NativeReply::Fallback=>{self.confirmed=true;self.waiting=false;Some(Outcome::Cancelled)},
             NativeReply::Rejected=>{self.waiting=false;self.cancel_requested=false;self.selected=None;None},
-            NativeReply::Waiting|NativeReply::MobileUpload=>None,
+            NativeReply::Waiting => { self.allow_original = self.waiting && !self.confirmed; None }
+            NativeReply::MobileUpload => None,
         }
     }
 }
@@ -97,8 +98,17 @@ impl WindowState{
             unsafe{let _=ShowWindow(picker.original,SW_SHOWNA);}return;
         }
         if let Some(outcome)=picker.submission.reply(reply){*picker.result.borrow_mut()=outcome;post(self.hwnd,WM_CLOSE,0,0);return;}
-        unsafe{let _=EnableWindow(picker.accept,!picker.submission.waiting);let _=EnableWindow(picker.original,!picker.submission.waiting);}
-        self.show_message(match reply{NativeReply::Rejected=>zsdesk_core::i18n::text("原程序未接受选择，请检查后重试"),_=>zsdesk_core::i18n::text("原程序尚未完成选择，可取消后重新打开")}.into());
+        if matches!(reply, NativeReply::Waiting) {
+            unsafe {
+                let _ = SetWindowTextW(picker.original, PCWSTR(zsdesk_core::i18n::wide("返回系统选择窗口").as_ptr()));
+                let _ = ShowWindow(picker.original, SW_SHOWNA);
+            }
+        }
+        unsafe {
+            let _ = EnableWindow(picker.accept, !picker.submission.waiting);
+            let _ = EnableWindow(picker.original, !picker.submission.waiting || picker.submission.allow_original);
+        }
+        self.show_message(match reply{NativeReply::Rejected=>zsdesk_core::i18n::text("原程序未接受选择，请检查后重试"),_=>zsdesk_core::i18n::text("原程序正在确认，可返回系统选择窗口继续")}.into());
     }
     pub(super) fn picker_height(&self)->i32{if self.picker.is_some(){self.s(FOOTER_H)}else{0}}
     pub(super) fn initialize_picker(&mut self)->Result<()>{
@@ -150,9 +160,9 @@ impl WindowState{
             ACCEPT=>{self.picker_accept();true},CANCEL=>{post(self.hwnd,WM_CLOSE,0,0);true},
             USE_ORIGINAL=>{
                 if let Some(p)=self.picker.as_mut(){
-                    if !p.submission.waiting && unsafe{IsWindowVisible(p.original)}.as_bool(){
+                    if (!p.submission.waiting || p.submission.allow_original) && unsafe{IsWindowVisible(p.original)}.as_bool(){
                         if p.options.events.send(Event::UseOriginal{token:p.options.token}).is_ok(){
-                            p.submission.waiting=true;
+                            p.submission.waiting=true;p.submission.allow_original=false;
                             unsafe{let _=EnableWindow(p.original,false);let _=EnableWindow(p.accept,false);}
                         }
                     }
@@ -234,8 +244,20 @@ pub(super) fn pre_translate(slot:&Slot,message:&MSG)->bool{
         assert!(submission.begin(&selected));assert!(!submission.confirmed);
         assert!(!submission.begin(&selected),"pending selection must remain single-shot");
         assert!(submission.reply(NativeReply::Waiting).is_none());assert!(!submission.confirmed&&submission.waiting);
+        assert!(submission.allow_original && !submission.begin(&selected));
         assert!(matches!(submission.reply(NativeReply::Accepted),Some(Outcome::Selected{..})));
         assert!(submission.confirmed);assert!(!submission.begin(&selected));
+    }
+    #[test]
+    fn native_fallback_releases_waiting_picker_without_a_second_submit() {
+        let selected = Outcome::Selected { paths: vec![PathBuf::from(r"E:\upload")], filter: 0 };
+        let mut pending = Submission::default();
+        assert!(pending.begin(&selected));
+        assert!(!pending.allow_original);
+        assert!(pending.reply(NativeReply::Waiting).is_none());
+        assert!(pending.allow_original);
+        assert!(matches!(pending.reply(NativeReply::Fallback), Some(Outcome::Cancelled)));
+        assert!(!pending.begin(&selected) && !pending.begin(&Outcome::Cancelled));
     }
     #[test]fn cancel_and_rejection_do_not_commit_a_tentative_selection(){
         let selected=Outcome::Selected{paths:vec![PathBuf::from(r"E:\folder")],filter:0};

@@ -31,7 +31,7 @@ pub use search::search_location;
 
 pub use events::{
     acknowledge_selection_changed, WM_BOOKMARK_PATH_DROPPED, WM_SHELL_FOLDER_INVOKED, WM_SHELL_NAVIGATED,
-    WM_SHELL_NAVIGATION_FAILED, WM_SHELL_SELECTION_CHANGED, WM_SHELL_PICKER_ACCEPT, WM_TREE_NAVIGATE,
+    WM_SHELL_NAVIGATION_FAILED, WM_SHELL_SELECTION_CHANGED, WM_SHELL_PICKER_ACCEPT, WM_TREE_NAVIGATE, WM_QUICK_ACCESS_CHANGED,
 };
 pub use explorer_browser::{ExplorerBrowserHost, Panes, MenuDiagnostics, menu_diagnostics};
 pub(crate) use explorer_browser::filesystem_path;

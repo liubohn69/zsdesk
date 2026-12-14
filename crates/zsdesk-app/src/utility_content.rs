@@ -63,7 +63,7 @@ impl Panel{
         y=line("ZSDesk",indent,y,self.title_font,primary);
         y=line(version,indent,y+self.s(3),self.font,secondary);
         y=y.max(self.s(58))+self.s(18);
-        let description=if crate::edition::DESKTOP_ONLY {"桌面格子"} else if crate::edition::DESKTOP {
+        let description=if crate::edition::desktop_only() {"桌面格子"} else if crate::edition::desktop() {
             "文件浏览、快速搜索、内容预览与桌面格子。"
         }else{"文件浏览、快速搜索与内容预览。"};
         y=line(zsdesk_core::i18n::text(description),0,y,self.font,primary);
@@ -196,9 +196,9 @@ impl Panel{
     #[test]fn english_shortcuts_keep_section_and_key_columns(){
         let _language=zsdesk_core::i18n::Scope::english(true);
         let rows=shortcut_rows(crate::window::shortcut_help_text());
-        assert_eq!(rows.iter().filter(|row|row.section).count(),if crate::edition::DESKTOP&&!crate::edition::DESKTOP_ONLY{2}else{1});
-        if !crate::edition::DESKTOP_ONLY{assert!(rows.iter().any(|row|row.key=="Ctrl+W / Ctrl+F4"&&row.description=="Close tab"));}
-        if crate::edition::DESKTOP{assert!(rows.iter().any(|row|row.key=="Hover"&&row.description=="Expand a collapsed fence"));}
+        assert_eq!(rows.iter().filter(|row|row.section).count(),if crate::edition::desktop()&&!crate::edition::desktop_only(){2}else{1});
+        if !crate::edition::desktop_only(){assert!(rows.iter().any(|row|row.key=="Ctrl+W / Ctrl+F4"&&row.description=="Close tab"));}
+        if crate::edition::desktop(){assert!(rows.iter().any(|row|row.key=="Hover"&&row.description=="Expand a collapsed fence"));}
     }
     #[test]fn shortcut_aliases_and_groups_keep_their_meaning(){
         let rows=shortcut_rows("文件管理器\nCtrl+W / Ctrl+F4 关闭标签　Ctrl+F1 展开或收起命令栏\n\n桌面格子\n鼠标悬停 展开格子");

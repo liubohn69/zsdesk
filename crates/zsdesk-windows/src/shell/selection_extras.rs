@@ -183,21 +183,40 @@ impl ExtraCommands {
 
 pub fn shortcut_folder(path: &std::path::Path) -> Option<zsdesk_core::model::explorer::ShellLocation> {
     if !path.extension()?.eq_ignore_ascii_case("lnk") { return None; }
-    let id = shortcut_target(path).ok()?;
-    let item = super::pidl::item_from_pidl(&id).ok()?;
-    let flag = windows::Win32::System::SystemServices::SFGAO_FOLDER;
-    if !unsafe { item.GetAttributes(flag) }.ok()?.contains(flag) { return None; }
-    unsafe { super::location_from_shell_item(&item) }
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, WIN32_FIND_DATAW},
+        System::SystemServices::SFGAO_FOLDER, UI::Shell::SLGP_RAWPATH};
+    let link = load_link(path).ok()?;
+    if let Some(item) = link_id(&link).ok().and_then(|id| super::pidl::item_from_pidl(&id).ok()) {
+        if unsafe { item.GetAttributes(SFGAO_FOLDER) }.is_ok_and(|attrs| attrs.contains(SFGAO_FOLDER)) {
+            if let Some(location) = unsafe { super::location_from_shell_item(&item) } { return Some(location); }
+        }
+    }
+    // A disconnected UNC shortcut may have only a saved filesystem target.
+    // GetPath reads the link's cached attributes without running its command.
+    let mut raw = vec![0u16; 32768];
+    let mut info = WIN32_FIND_DATAW::default();
+    unsafe { link.GetPath(&mut raw, &mut info, SLGP_RAWPATH.0 as u32) }.ok()?;
+    let len = raw.iter().position(|ch| *ch == 0)?;
+    let folder = PathBuf::from(std::ffi::OsString::from_wide(&raw[..len]));
+    if !folder.is_absolute() || info.dwFileAttributes == u32::MAX
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 { return None; }
+    Some(zsdesk_core::model::explorer::ShellLocation::Path(folder))
 }
 
-fn shortcut_target(path: &std::path::Path) -> Result<Vec<u8>> {
+fn load_link(path: &std::path::Path) -> Result<IShellLinkW> {
     use std::os::windows::ffi::OsStrExt;
     let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }?;
-    unsafe {
-        link.cast::<IPersistFile>()?
-            .Load(PCWSTR(name.as_ptr()), STGM_READ)
-    }?;
+    unsafe { link.cast::<IPersistFile>()?.Load(PCWSTR(name.as_ptr()), STGM_READ) }?;
+    Ok(link)
+}
+
+fn shortcut_target(path: &std::path::Path) -> Result<Vec<u8>> {
+    link_id(&load_link(path)?)
+}
+
+fn link_id(link: &IShellLinkW) -> Result<Vec<u8>> {
     let target = unsafe { link.GetIDList() }?;
     if target.is_null() {
         return Err(E_INVALIDARG.into());

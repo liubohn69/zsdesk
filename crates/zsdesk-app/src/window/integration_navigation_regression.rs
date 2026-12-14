@@ -75,9 +75,87 @@ fn app(owner:HWND,source:HWND,back:bool) {
     assert_eq!(handled.0,1,"synchronous app command was not consumed");
 }
 
+fn bookmark_and_address_navigation(runner: &Runner, output: &Path) -> Result<()> {
+    use windows::{core::Interface, Win32::{System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER},
+        UI::Shell::{IShellLinkW, ShellLink}}};
+    use zsdesk_core::model::explorer::Bookmark;
+    let target = output.join("收藏目标 中文");
+    fs::create_dir_all(&target)?;
+    let shortcut = output.join("收藏夹快捷方式.lnk");
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)? };
+    unsafe {
+        link.SetPath(PCWSTR(wide(&target.to_string_lossy()).as_ptr()))?;
+        link.cast::<IPersistFile>()?.Save(PCWSTR(wide(&shortcut.to_string_lossy()).as_ptr()), true)?;
+    }
+    let original = path(runner);
+    {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        state.session.bookmarks = vec![Bookmark::link(90, "收藏目标".into(), ShellLocation::Path(shortcut), None)];
+        state.session.ui.show_bookmarks = true;
+        state.session.ui.bookmark_display = zsdesk_core::model::explorer::BookmarkDisplay::Expanded;
+        unsafe { state.rebuild_bookmarks(); state.open_bookmark(0, false); }
+    }
+    settled(runner)?;
+    ensure!(path(runner) == ShellLocation::Path(target.clone()), "folder link did not navigate inside the window");
+    {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        ensure!(state.session.tabs.len() == 1, "default bookmark unexpectedly created a tab");
+        if let Some(tree) = &state.tree {
+            let original_tree = tree.hwnd();
+            tree.refresh_quick_access()?;
+            ensure!(tree.hwnd() == original_tree && unsafe { IsWindow(Some(original_tree)) }.as_bool(),
+                "quick access refresh replaced the rest of the navigation tree");
+        }
+        let crumb = state.crumb_slots.iter().rev().find(|s| matches!(s.part, CrumbPart::Crumb(_)))
+            .context("no address segment")?.rect;
+        let point = POINT { x: crumb.x + crumb.width / 2, y: crumb.y + crumb.height / 2 };
+        state.mouse_down(point);
+        ensure!(state.take_address_drag(point).is_none(), "click triggered a drag");
+        let drag = state.take_address_drag(POINT { x: point.x - 150, y: point.y + 45 });
+        ensure!(drag == Some(ShellLocation::Path(target.clone())), "drag did not keep pressed segment");
+        ensure!(state.pressed.is_none() && state.address_press.is_none(), "drag retained the click");
+        let _ = unsafe { ReleaseCapture() };
+        let icon = POINT { x: state.layout.address.x + state.s(14), y: point.y };
+        ensure!(state.arm_address_drag(icon), "folder icon not draggable");
+        if let Some(arrow) = state.crumb_slots.iter().find(|s| matches!(s.part, CrumbPart::Chevron(_))) {
+            let p = POINT { x: arrow.rect.x + 1, y: point.y };
+            ensure!(!state.arm_address_drag(p), "chevron started a drag");
+        }
+        state.address_press = None;
+        state.apply_interface_choice("open-folders-new-tab");
+        ensure!(storage::load(&state.config_path)?.ui.open_folders_in_new_tab, "tab setting not saved");
+        unsafe { state.travel(true); }
+    }
+    settled(runner)?;
+    ensure!(path(runner) == original, "history did not stay in the original tab");
+    unsafe { runner.slot.borrow_mut().as_mut().unwrap().open_bookmark(0, false); }
+    settled(runner)?;
+    {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        ensure!(state.session.tabs.len() == 2 && state.session.tabs[0].current() == &original
+            && state.current_location() == &ShellLocation::Path(target), "bookmark did not create one new tab");
+        unsafe { state.go_up(); }
+    }
+    settled(runner)?;
+    {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        ensure!(state.session.tabs.len() == 2 && state.current_location().as_path() == Some(output), "Up created a tab");
+        state.apply_interface_choice("open-folders-new-tab");
+        unsafe { state.close_tab(1); }
+    }
+    settled(runner)?;
+    ensure!(path(runner) == original, "failed to restore original tab");
+    Ok(())
+}
+
 fn run(output:&Path)->Result<serde_json::Value> {
     unsafe { OleInitialize(None)?; }let _apartment=Apartment;
     let runner=create(output)?;
+    bookmark_and_address_navigation(&runner, output)?;
     let first=output.join("第一层 中文");let second=output.join("second folder");let third=output.join("third");
     for directory in [&second,&third] { fs::create_dir_all(directory)?; }
     ensure!(folder_text(runner.hwnd)?==first.to_string_lossy(),"initial folder endpoint mismatch");
@@ -173,7 +251,7 @@ fn run(output:&Path)->Result<serde_json::Value> {
     }
     drop(runner);pump(HWND::default(),25);
     ensure!(!unsafe { IsWindow(Some(endpoint)) }.as_bool(),"folder endpoint survived its owner");
-    Ok(serde_json::json!({"native_shell_history":true,"child_side_back_forward":true,"driver_app_commands":true,"duplicate_driver_pair_once":true,
+    Ok(serde_json::json!({"bookmark_folder_link":true,"new_tab_toggle":true,"address_drag":true,"native_shell_history":true,"child_side_back_forward":true,"driver_app_commands":true,"duplicate_driver_pair_once":true,
         "address_and_rename_protected":true,"pending_and_tab_paths_cleared":true,"virtual_and_search_paths_empty":true,"read_only_endpoint":true,"endpoint_destroyed":true,"listary_plugin_contract":probe_state,"actual_listary_application":"not exercised"}))
 }
 

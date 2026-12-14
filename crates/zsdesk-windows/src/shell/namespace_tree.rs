@@ -133,6 +133,8 @@ pub struct NamespaceTreeHost {
     tree: INameSpaceTreeControl,
     events: INameSpaceTreeControlEvents,
     _filter: IShellItemFilter,
+    quick_access: Option<IShellItem>,
+    _quick_access_changes: Option<super::notify::ChangeNotify>,
     advise_cookie: u32,
     hwnd: HWND,
     last_location: Rc<RefCell<Option<IShellItem>>>,
@@ -187,13 +189,13 @@ impl NamespaceTreeHost {
             pidl:None, parsing_name: QUICK_ACCESS.into(),
             title: "快速访问".into(),
         };
-        let quick_access_added = unsafe { shell_item(&quick_access) }.is_ok_and(|item| {
+        let quick_access = unsafe { shell_item(&quick_access) }.ok().filter(|item| {
             // Quick access is where the user's folders live now that This PC
             // shows drives only; keep its pinned folders visible at startup.
-            unsafe { tree.AppendRoot(&item, enum_flags, (NSTCRS_VISIBLE.0 | NSTCRS_EXPANDED.0) as u32, &filter) }.is_ok()
+            unsafe { tree.AppendRoot(item, enum_flags, (NSTCRS_VISIBLE.0 | NSTCRS_EXPANDED.0) as u32, &filter) }.is_ok()
         });
         let windows10 = crate::theme::windows10_shell(crate::theme::os_build());
-        if !quick_access_added && !windows10 {
+        if quick_access.is_none() && !windows10 {
             for folder in [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents,
                 &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos] {
                 if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(folder, KF_FLAG_DEFAULT, None) } {
@@ -235,7 +237,9 @@ impl NamespaceTreeHost {
         let events: INameSpaceTreeControlEvents = TreeEvents { hwnd: parent.0 as isize, syncing: syncing.clone(),pending_sync:Rc::downgrade(&pending_sync) }.into();
         let advise_cookie = unsafe { tree.TreeAdvise(&events)? };
         PENDING_SYNCS.with(|pending|{pending.borrow_mut().insert(hwnd.0 as isize,Rc::downgrade(&pending_sync));});
-        let host = Self { tree, events, _filter: filter, advise_cookie, hwnd, last_location,
+        let changes = quick_access.as_ref().and_then(super::pidl::item_pidl).and_then(|pidl|
+            super::notify::ChangeNotify::register(parent, super::WM_QUICK_ACCESS_CHANGED, &[pidl], false));
+        let host = Self { tree, events, _filter: filter, quick_access, _quick_access_changes: changes, advise_cookie, hwnd, last_location,
             last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible };
         if let Some(view) = host.tree_view() {
             unsafe {SetWindowSubclass(view,Some(tree_sync_subclass),SYNC_TIMER,hwnd.0 as usize)}.ok()?;
@@ -393,6 +397,25 @@ impl NamespaceTreeHost {
             row=unsafe {self.tree.GetNextItem(&current,NSTCGNI_NEXTVISIBLE)}.ok();
         }
         None
+    }
+
+    /// Re-enumerate the virtual root in place. Keep expanded drives, libraries,
+    /// network trees and the keyboard focus in the file view intact.
+    pub fn refresh_quick_access(&self) -> Result<()> {
+        let Some(item) = self.quick_access.as_ref() else { return Ok(()); };
+        let _scope = TreeSyncScope::new(self.hwnd, self.syncing.clone(), self.pending_sync.generation.clone());
+        let expanded = unsafe { self.tree.GetItemState(item, NSTCIS_EXPANDED.0 as u32) }
+            .map_or(true, |flags| flags & NSTCIS_EXPANDED.0 as u32 != 0);
+        let style = NSTCRS_VISIBLE.0 | if expanded { NSTCRS_EXPANDED.0 } else { 0 };
+        unsafe {
+            self.tree.RemoveRoot(item)?;
+            self.tree.InsertRoot(0, item, navigation_enum_flags(), style as u32, &self._filter)?;
+        }
+        let previous = self.last_location.borrow().clone();
+        if let Some(row) = previous.as_ref().and_then(|current| unsafe { self.shown_row(current) }) {
+            unsafe { self.select_exposed(&row); }
+        }
+        Ok(())
     }
 
     fn clear_selection(&self) {
@@ -750,6 +773,8 @@ impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
         Err(Error::from_hresult(windows::core::HRESULT(0x80004001u32 as i32)))
     }
     fn OnAfterContextMenu(&self, _item: Ref<IShellItem>, _menu: Ref<IContextMenu>, _riid: *const windows::core::GUID, result: *mut *mut core::ffi::c_void) -> Result<()> {
+        // Providers do not all send SHCNE_UPDATEDIR after an unpin.
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), super::WM_QUICK_ACCESS_CHANGED, WPARAM(0), LPARAM(0)) };
         if !result.is_null() { unsafe { *result = std::ptr::null_mut(); } }
         Err(Error::from_hresult(windows::core::HRESULT(0x80004001u32 as i32)))
     }

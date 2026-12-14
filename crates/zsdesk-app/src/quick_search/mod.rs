@@ -9,7 +9,7 @@ use std::path::{Path,PathBuf};
 use anyhow::{Context,Result};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Action {Open,Settings,Resident,Stop,Status,EnableAtLogin,Disable}
-pub(crate) fn dialog_enabled(profile:&Path)->bool{!crate::edition::DESKTOP_ONLY&&crate::storage::load(profile).is_ok_and(|session|session.ui.file_dialog_takeover)}
+pub(crate) fn dialog_enabled(profile:&Path)->bool{!crate::edition::desktop_only()&&crate::storage::load(profile).is_ok_and(|session|session.ui.file_dialog_takeover)}
 
 pub fn launch(profile: &Path, settings: bool) -> Result<()> {
     if control::signal(profile, if settings { "settings" } else { "open" })? { return Ok(()); }
@@ -21,6 +21,7 @@ pub(crate) fn needs_background(profile:&Path)->bool{
 }
 
 pub fn start_if_enabled(profile: &Path) -> Result<()> {
+    if crate::edition::desktop_only() { return Ok(()); }
     let prefs=control::load(profile)?.preferences;
     if (!prefs.enabled && !needs_background(profile)) || control::running(profile) { return Ok(()); }
     spawn_utility(profile,if prefs.start_with_windows{"--background"}else{"--window-background"})

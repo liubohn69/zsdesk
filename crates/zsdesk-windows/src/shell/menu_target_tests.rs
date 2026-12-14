@@ -90,6 +90,9 @@ fn classic_list_view_context_hit_selects_exact_row_and_preserves_selected_group(
     ensure!(selected(fixture.list)==[0,1],"right click on a selected row lost multiple selection");
     ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,2,35)?).context("prepare unselected third row")?==ViewMenuTarget::Selection,"new item was not hit");
     ensure!(selected(fixture.list)==[2],"clicked file did not replace an unrelated selection");
+    ensure!(selected_at(fixture.owner, row_point(fixture.list, 2, 220)?), "delayed selection was not recognized");
+    ensure!(!selected_at(fixture.owner, row_point(fixture.list, 0, 35)?), "a new row was mistaken for the selection");
+    ensure!(selected(fixture.list)==[2], "delayed verification changed the selection");
     ensure!(prepare(fixture.owner,fixture.owner,row_point(fixture.list,0,220)?).context("prepare first-row report subitem")?==ViewMenuTarget::Selection,"report subitem was not part of its file row");
     ensure!(selected(fixture.list)==[0],"subitem hit selected the wrong row");
     ensure!(prepare(fixture.owner,fixture.list,LPARAM(-1))?==ViewMenuTarget::CurrentSelection,"keyboard menu did not preserve its selection contract");

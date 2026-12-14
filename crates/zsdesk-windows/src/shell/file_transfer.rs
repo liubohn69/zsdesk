@@ -169,6 +169,30 @@ pub fn drag_paths(owner:HWND,paths:&[PathBuf])->Result<()> {
     let data=file_data_object(owner,paths,None)?;
     unsafe { windows::Win32::UI::Shell::SHDoDragDrop(Some(owner),&data,None,DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK) }.map(|_| ())
 }
+/// An address is a reference to the open folder. Offer shortcuts and copies,
+/// never a move of the directory being browsed. Keep CIDA/HDROP for Shell
+/// targets and add Unicode text for applications that accept a path string.
+pub fn drag_address(owner: HWND, location: &zsdesk_core::model::explorer::ShellLocation) -> Result<()> {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
+    let data = address_data_object(owner, location)?;
+    unsafe { SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_LINK | DROPEFFECT_COPY) }.map(|_| ())
+}
+
+fn address_data_object(owner: HWND, location: &zsdesk_core::model::explorer::ShellLocation)
+    -> Result<windows::Win32::System::Com::IDataObject>
+{
+    let pidl = super::pidl::location_pidl(location)
+        .ok_or_else(|| invalid(zsdesk_core::i18n::text("无法读取文件标识")))?;
+    let data = crate::desktop::data_object(owner, &[pidl])?;
+    if let Some(path) = location.as_path() {
+        let bytes = wide(path).into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let _ = add_data(&data, 13, &bytes); // CF_UNICODETEXT
+    }
+    let format = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    if format != 0 { let _ = add_data(&data, format as u16, &4u32.to_le_bytes()); }
+    Ok(data)
+}
+
 fn file_data_object(owner:HWND,paths:&[PathBuf],cut:Option<bool>)->Result<windows::Win32::System::Com::IDataObject>{
     // Shell's IDataObject carries CIDA and delayed descriptor/content formats
     // used by remote clipboard bridges and copy handlers, as well as HDROP.
@@ -182,8 +206,12 @@ fn file_data_object(owner:HWND,paths:&[PathBuf],cut:Option<bool>)->Result<window
 
 fn set_drop_effect(data: &windows::Win32::System::Com::IDataObject, cut: bool) -> Result<()> {
     let format=unsafe{RegisterClipboardFormatW(w!("Preferred DropEffect"))};if format==0{return Err(Error::from_thread());}
-    let mut memory=Memory::new(&(if cut{2u32}else{1u32}).to_le_bytes())?;
-    let descriptor=windows::Win32::System::Com::FORMATETC{cfFormat:format as u16,ptd:std::ptr::null_mut(),
+    add_data(data, format as u16, &(if cut { 2u32 } else { 1u32 }).to_le_bytes())
+}
+
+fn add_data(data: &windows::Win32::System::Com::IDataObject, format: u16, bytes: &[u8]) -> Result<()> {
+    let mut memory=Memory::new(bytes)?;
+    let descriptor=windows::Win32::System::Com::FORMATETC{cfFormat:format,ptd:std::ptr::null_mut(),
         dwAspect:windows::Win32::System::Com::DVASPECT_CONTENT.0,lindex:-1,tymed:windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32};
     let medium=windows::Win32::System::Com::STGMEDIUM{tymed:windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32,
         u:windows::Win32::System::Com::STGMEDIUM_0{hGlobal:memory.0},pUnkForRelease:std::mem::ManuallyDrop::new(None)};

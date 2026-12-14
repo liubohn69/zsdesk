@@ -126,7 +126,7 @@ fn string_handle(instance:u32,value:&str)->Result<HSZ>{
 pub(crate) struct Server{state:Rc<State>,_resources:Resources}
 impl Server{
     pub(crate) fn start(profile:&Path)->Result<Option<Self>>{
-        if crate::edition::DESKTOP_ONLY{return Ok(None);}
+        if crate::edition::desktop_only(){return Ok(None);}
         if !same_absolute(profile,&crate::storage::config_path()){return Ok(None);}
         let profile=std::path::absolute(profile)?;let executable=std::env::current_exe()?;
         if let Err(error)=integration::upgrade_default(&executable,&profile.with_file_name("takeover-backup.json")){

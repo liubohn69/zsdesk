@@ -191,16 +191,37 @@ fn pointer_hit(view:HWND,source:HWND,position:LPARAM)->Hit{
 
 pub(super) fn classify(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{pointer_hit(view,source,position).target}
 
+/// A delayed menu may observe selection, but must never select a new item
+/// that moved under the pointer during a refresh.
+pub(super) fn selected_at(view: HWND, position: LPARAM) -> bool {
+    let hit = pointer_hit(view, view, position);
+    if hit.target != ViewMenuTarget::Selection { return false; }
+    if let Some((window, index)) = hit.list_item {
+        return unsafe { SendMessageW(window, LVM_GETITEMSTATE,
+            Some(windows::Win32::Foundation::WPARAM(index as usize)),
+            Some(LPARAM(LVIS_SELECTED.0 as isize))) }.0 != 0;
+    }
+    if let Some(element) = hit.automation {
+        return unsafe { element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .and_then(|selection| selection.CurrentIsSelected()) }.is_ok_and(|value| value.as_bool());
+    }
+    hit.object.is_some_and(|object| unsafe { object.get_accState(&hit.child) }
+        .and_then(|value| u32::try_from(&value)).is_ok_and(|state| state & STATE_SYSTEM_SELECTED != 0))
+}
+
 /// Mouse menus bind to the clicked item. Preserve an existing multi-selection
 /// only when that item already belongs to it; keyboard menus use the selection.
 pub(super) fn prepare(view:HWND,source:HWND,position:LPARAM)->Result<ViewMenuTarget>{
     let hit=pointer_hit(view,source,position);
     if hit.target!=ViewMenuTarget::Selection{return Ok(hit.target);}
     if let Some((window,index))=hit.list_item{
-        let Some(identity)=list_identity(window,index)else{select_list_accessible(window,index)?;return Ok(hit.target);};
         let selected=unsafe{SendMessageW(window,LVM_GETITEMSTATE,Some(windows::Win32::Foundation::WPARAM(index as usize)),Some(LPARAM(LVIS_SELECTED.0 as isize)))}.0!=0;
-        let mut current=index;
-        if !selected{
+        // Most Shell lists use owner data. An already-selected row needs no
+        // accessibility round trip and must retain the entire selected group.
+        if selected { return Ok(hit.target); }
+        let Some(identity)=list_identity(window,index)else{select_list_accessible(window,index)?;return Ok(hit.target);};
+        let current;
+        {
             let mut item=LVITEMW{stateMask:LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0|LVIS_FOCUSED.0),..Default::default()};
             unsafe{SendMessageW(window,LVM_SETITEMSTATE,Some(windows::Win32::Foundation::WPARAM(usize::MAX)),Some(LPARAM((&mut item as*mut LVITEMW)as isize)));}
             current=unsafe{SendMessageW(window,LVM_MAPIDTOINDEX,Some(windows::Win32::Foundation::WPARAM(identity as usize)),None)}.0 as i32;

@@ -4,6 +4,7 @@ use std::{ffi::OsString,time::{Duration,Instant}};
 
 pub(super) const TIMER:usize=26;
 pub(super) struct Pending {
+    refresh_after: Option<Instant>,
     tab:u64,location:ShellLocation,names:Vec<OsString>,rename:bool,rename_requested:Option<Instant>,deadline:Instant,confirm_after:Option<Instant>,confirmed_once:bool,cursor:usize,input:Option<global_search::InputWatch>,
 }
 impl WindowState {
@@ -12,6 +13,7 @@ impl WindowState {
         if self.rename_follow.take().is_some() { let _ = unsafe { KillTimer(Some(self.hwnd), super::rename_follow::TIMER) }; }
         let duration=Duration::from_secs(8)+Duration::from_millis((names.len().min(10_000).div_ceil(32)as u64)*50);
         self.deferred_selection=Some(Pending{tab:self.session.active_tab().id,location:self.current_location().clone(),
+            refresh_after: rename.then(|| Instant::now() + Duration::from_millis(850)),
             names,rename,rename_requested:None,deadline:Instant::now()+duration,confirm_after:None,confirmed_once:false,cursor:0,input:global_search::InputWatch::new()});
         unsafe{SetTimer(Some(self.hwnd),TIMER,50,None);}
     }
@@ -34,7 +36,10 @@ impl WindowState {
     }
     pub(super) fn poll_deferred_selection(&mut self){
         let Some(mut request)=self.deferred_selection.take()else{return;};
-        if Instant::now()>=request.deadline{return;}
+        if Instant::now() >= request.deadline {
+            diagnostics::record("selection", "item-not-materialized", None);
+            return;
+        }
         if request.tab!=self.session.active_tab().id||!shell_registration::same_location(&request.location,self.current_location()){
             return;
         }
@@ -43,14 +48,22 @@ impl WindowState {
             return;
         }
         if request.input.as_ref().is_some_and(global_search::InputWatch::changed){return;}
-        if request.rename&&!self.background_pane&&request.rename_requested.is_some(){
-            let focus=unsafe{GetFocus()};
-            if text_input_window(focus)&&!self.view_hwnd.0.is_null()&&unsafe{IsChild(self.view_hwnd,focus)}.as_bool(){
-                self.watch_inline_rename(focus);return;
+        if request.rename && !self.background_pane {
+            let focus = unsafe { GetFocus() };
+            if text_input_window(focus) && !self.view_hwnd.0.is_null() && unsafe { IsChild(self.view_hwnd, focus) }.as_bool() {
+                // ShellNew may already have opened the editor. Re-selecting the
+                // item would dismiss it. Never take over an unrelated edit.
+                let selected = self.browser.as_ref().map(|b| b.selection_paths_limit(2)).unwrap_or_default();
+                if selected.len() == 1 && self.current_location().as_path().is_some_and(|parent|
+                    crate::explorer_forwarder::same_path(&parent.join(&request.names[0]), std::path::Path::new(&selected[0])))
+                {
+                    self.watch_inline_rename(focus);
+                }
+                return;
             }
             // Shell can acknowledge SVSI_EDIT before its inline editor exists.
             // Keep the same guarded request alive while those messages drain.
-            if request.rename_requested.is_some_and(|at|at.elapsed()<Duration::from_millis(200)){
+            if request.rename_requested.is_some_and(|at|at.elapsed()<Duration::from_millis(260)){
                 self.deferred_selection=Some(request);return;
             }
         }
@@ -91,6 +104,18 @@ impl WindowState {
                 request.confirm_after=Some(Instant::now()+Duration::from_millis(350));
             } else {
                 if end==request.names.len(){return;}request.cursor=end;
+            }
+        }
+        if result.is_some_and(|r| r.is_err()) && request.refresh_after.is_some_and(|at| Instant::now() >= at)
+            && request.rename_requested.is_none() && !self.background_pane
+        {
+            // Some network providers do not promptly deliver SHCNE_MKDIR.
+            // Refresh the same view once, without discarding the guarded request.
+            request.refresh_after = None;
+            if let Some(browser) = &self.browser {
+                if let Ok(view) = unsafe { browser.current_view() } {
+                    let _ = unsafe { view.Refresh() };
+                }
             }
         }
         if Instant::now()<request.deadline{self.deferred_selection=Some(request);}

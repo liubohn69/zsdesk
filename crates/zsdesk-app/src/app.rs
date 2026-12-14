@@ -244,7 +244,7 @@ pub(crate) fn runtime_profile(args:&[OsString])->Result<Option<PathBuf>>{
     Ok(Some(std::path::absolute(options.profile.map(|p|p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?))
 }
 fn edition_arguments(mut args:Vec<OsString>)->Result<Vec<OsString>>{
-    if !crate::edition::DESKTOP_ONLY{return Ok(args);}
+    if !crate::edition::desktop_only(){return Ok(args);}
     let options=parse(args.iter().cloned())?;
     if options.uninstall_integration{return Ok(args);}
     if options.integration_enable||options.integration_refresh||options.routing_apply||options.win_e||options.focus_search||options.diagnostics_main.is_some()
@@ -283,6 +283,7 @@ fn verify_desktop_manifest() -> Result<()> {
 
 pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     if args.first().is_some_and(|arg|arg=="--active-folder") {
+        if crate::edition::desktop_only() { bail!("Desktop Box has no file manager"); }
         let profile=match &args[1..] {
             []=>crate::storage::config_path(),
             [option,dir] if option=="--profile-dir" && PathBuf::from(dir).is_absolute()=>PathBuf::from(dir).join("explorer-session.json"),
@@ -293,10 +294,11 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "--build-info") {
         if args.len() != 1 { bail!("--build-info 不能与其他参数混用"); }
-        if crate::edition::DESKTOP { verify_desktop_manifest()?; }
+        if crate::edition::desktop() { verify_desktop_manifest()?; }
         println!("{}", serde_json::json!({"product":"ZSDesk", "version":env!("CARGO_PKG_VERSION"),
-            "edition":crate::edition::key(), "edition_name":crate::edition::name(),
-            "network":crate::edition::NETWORK, "desktop":crate::edition::DESKTOP, "themed":crate::edition::THEMED,"desktop_only":crate::edition::DESKTOP_ONLY,"platform":"windows-x64"}));
+            "edition":crate::edition::key(), "edition_name":crate::edition::name(), "modules":crate::edition::active(),
+            "profile":crate::edition::profile_name(), "application_id":crate::edition::application_id(),
+            "network":crate::edition::network(), "desktop":crate::edition::desktop(), "themed":crate::edition::themed(),"desktop_only":crate::edition::desktop_only(),"platform":"windows-x64"}));
         return Ok(());
     }
     let args=edition_arguments(args)?;
@@ -333,11 +335,11 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     }
     if let Some(report)=opts.diagnostics_main{return crate::instance::diagnose(&config,&std::path::absolute(report)?);}
     match opts.mode {
-        Mode::Desktop(_) | Mode::Guard(..) | Mode::ImportTencent if !crate::edition::DESKTOP => {
+        Mode::Desktop(_) | Mode::Guard(..) | Mode::ImportTencent if !crate::edition::desktop() => {
             bail!("ZSDesk {} 不包含桌面格子，请使用桌面版或全量版", crate::edition::name())
         }
         Mode::Desktop(command) => {
-            if !matches!(command,DesktopCommand::Quit|DesktopCommand::Diagnostics(_)){let _=crate::quick_search::start_if_enabled(&config);}
+            if !crate::edition::desktop_only() && !matches!(command,DesktopCommand::Quit|DesktopCommand::Diagnostics(_)){let _=crate::quick_search::start_if_enabled(&config);}
             return desktop::run(desktop_config, config, command);
         },
         Mode::Guard(pid,thread) => return desktop::guard(desktop_config, pid,thread),
@@ -455,10 +457,10 @@ mod tests {
         assert_eq!(parse(ordinary).unwrap().target,Some(r"E:\中文 空格".into()));
     }
     #[test]fn standalone_box_routes_to_desktop_and_keeps_a_separate_identity(){
-        if crate::edition::DESKTOP_ONLY{
+        if crate::edition::desktop_only(){
             let arguments=edition_arguments(vec![]).unwrap();assert!(matches!(parse(arguments).unwrap().mode,Mode::Desktop(DesktopCommand::Show)));
             assert_eq!(crate::edition::key(),"desktop-box");assert_eq!(crate::edition::profile_name(),"ZSDesk-DesktopBox");
-            assert!(!crate::edition::NETWORK&&!crate::edition::THEMED);
+            assert!(!crate::edition::network()&&!crate::edition::themed());
             assert_ne!(crate::edition::desktop_startup_value(),"ZSDesk.Desktop");
             for argument in ["--focus-search","--win-e","--integration-enable","--background",r"E:\folder"]{assert!(edition_arguments(vec![argument.into()]).is_err());}
         }else{assert!(edition_arguments(vec![]).unwrap().is_empty());}

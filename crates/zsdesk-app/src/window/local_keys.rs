@@ -159,6 +159,48 @@ fn set_binding(bindings: &mut BTreeMap<u16,String>, id: u16, default: &str, key:
     Ok(())
 }
 
+/// Prepare both changes off to the side. Only another configurable primary
+/// binding may be exchanged; aliases and fixed shortcuts stay reserved.
+struct BindingEdit {
+    next: BTreeMap<u16, String>,
+    swap: Option<(&'static str, String)>,
+}
+
+fn plan_binding(current: &BTreeMap<u16, String>, id: u16, value: &str) -> anyhow::Result<BindingEdit> {
+    let &(_, _, default) = ACTIONS.iter().find(|row| row.0 == id)
+        .ok_or_else(|| anyhow::anyhow!("Unknown shortcut"))?;
+    let mut next = current.clone();
+    if value.is_empty() {
+        next.insert(id, String::new());
+        return Ok(BindingEdit { next, swap: None });
+    }
+    let invalid = || anyhow::anyhow!("{}", zsdesk_core::i18n::text("请选择文件窗口可用的快捷键"));
+    let key = chord(value).ok_or_else(invalid)?;
+    let mut swap = None;
+    if conflict(id, key, current) {
+        let &(other, name, other_default) = ACTIONS.iter().find(|&&(other, _, fallback)| {
+            other != id && chord(current.get(&other).map_or(fallback, String::as_str)) == Some(key)
+        }).ok_or_else(|| anyhow::anyhow!("{}", zsdesk_core::i18n::text("快捷键已被占用")))?;
+        let previous = current.get(&id).map_or(default, String::as_str);
+        next.insert(id, String::new());
+        next.insert(other, String::new());
+        if !previous.is_empty() {
+            let old = chord(previous).ok_or_else(invalid)?;
+            set_binding(&mut next, other, other_default, old, previous.into())?;
+        }
+        swap = Some((name, previous.into()));
+    }
+    set_binding(&mut next, id, default, key, value.into())?;
+    Ok(BindingEdit { next, swap })
+}
+
+fn apply_if_current(saved: &mut BTreeMap<u16, String>, expected: &BTreeMap<u16, String>,
+                    next: BTreeMap<u16, String>) -> anyhow::Result<BTreeMap<u16, String>> {
+    anyhow::ensure!(saved == expected, "{}", zsdesk_core::i18n::text("其他窗口已更改快捷键，请重新设置"));
+    *saved = next;
+    Ok(saved.clone())
+}
+
 pub(super) fn hint(text: &str, bindings: &BTreeMap<u16,String>) -> String {
     let Some((label, default))=text.rsplit_once('\t') else {return text.into()};
     let Some(&(id,_,_))=ACTIONS.iter().find(|row| row.2==default) else {return text.into()};
@@ -208,7 +250,7 @@ pub(super) fn bookmark_hint(text: &str, bindings: &BTreeMap<u16,String>) -> Stri
 impl WindowState {
     pub(super) fn edit_local_shortcuts(&mut self) -> anyhow::Result<()> {
         let mut items = Vec::new();
-        let mut current = storage::load(&self.config_path)?.ui.local_shortcuts;
+        let current = storage::load(&self.config_path)?.ui.local_shortcuts;
         for &(id, label, default) in ACTIONS {
             let key = current.get(&id).map_or(default, String::as_str);
             let key = if key.is_empty() { zsdesk_core::i18n::text("未绑定") } else { key };
@@ -238,32 +280,32 @@ impl WindowState {
         let Some(value) = shortcut::edit_local(
             self.hwnd,
             &self.config_path,
-            current.remove(&id).unwrap_or_else(|| default.into()),
+            current.get(&id).cloned().unwrap_or_else(|| default.into()),
             zsdesk_core::i18n::text(label),
         )?
         else {
             return Ok(());
         };
-        if value.is_empty() {
-            self.session.ui.local_shortcuts = storage::update_shared_ui(&self.config_path, |ui| {
-                ui.local_shortcuts.insert(id, String::new());
-                ui.local_shortcuts.clone()
-            })?;
-            self.publish_input_preferences();
-            return Ok(());
-        }
-        let key = chord(&value).ok_or_else(|| {
-            anyhow::anyhow!("{}", zsdesk_core::i18n::text("请选择文件窗口可用的快捷键"))
-        })?;
+        let edit = plan_binding(&current, id, &value)?;
         let global = control::load(&self.config_path)?.preferences;
-        anyhow::ensure!(
-            !global.enabled || chord(&global.hotkey) != Some(key),
-            "{}",
-            zsdesk_core::i18n::text("快捷键已被占用")
-        );
+        if global.enabled {
+            if let Some(global_key) = chord(&global.hotkey) {
+                anyhow::ensure!(chord(&value) != Some(global_key)
+                    && !edit.swap.as_ref().is_some_and(|(_, old)| chord(old) == Some(global_key)),
+                    "{}", zsdesk_core::i18n::text("快捷键已被占用"));
+            }
+        }
+        if let Some((other, previous)) = &edit.swap {
+            let old = if previous.is_empty() { zsdesk_core::i18n::text("未绑定") } else { previous };
+            let prompt = zsdesk_core::tr_format!("是否交换这两个命令的快捷键？\n\n{} → {}\n{} → {}",
+                zsdesk_core::i18n::text(label), value, zsdesk_core::i18n::text(other), old);
+            let answer = unsafe { MessageBoxW(Some(self.hwnd), PCWSTR(wide(&prompt).as_ptr()),
+                PCWSTR(zsdesk_core::i18n::wide("文件窗口快捷键").as_ptr()),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
+            if answer != IDYES { return Ok(()); }
+        }
         self.session.ui.local_shortcuts = storage::update_shared_ui(&self.config_path, |ui| {
-            set_binding(&mut ui.local_shortcuts, id, default, key, value)?;
-            Ok::<_, anyhow::Error>(ui.local_shortcuts.clone())
+            apply_if_current(&mut ui.local_shortcuts, &current, edit.next)
         })??;
         self.publish_input_preferences();
         Ok(())
@@ -373,6 +415,33 @@ mod tests {
         map.insert(2190,"Ctrl+F8".into());
         assert_eq!(tooltip(Hit::Command(zsdesk_ui::chrome::CommandId::Delete),"Delete (Del)".into(),&map),"Delete (Ctrl+F8)");
     }
+    #[test]
+    fn confirmed_exchange_is_atomic_reversible_and_does_not_change_the_other_delete() {
+        let initial = BTreeMap::new();
+        let plan = plan_binding(&initial, 2190, "Ctrl+D").unwrap();
+        assert_eq!(plan.swap, Some(("收藏当前文件夹", "Del".into())));
+        assert!(initial.is_empty()); // cancelling the prompt has no effect
+        assert_eq!(plan.next[&2190], "Ctrl+D");
+        assert_eq!(plan.next[&2010], "Del");
+        assert!(!plan.next.contains_key(&2191));
+        let help = help_with_bindings("Ctrl+D 收藏　Del 删除　Shift+Del 永久删除\n桌面格子\nDel 删除", &plan.next);
+        assert_eq!(help, "Del 收藏　Ctrl+D 删除　Shift+Del 永久删除\n桌面格子\nDel 删除");
+        let mut stale = initial.clone();
+        stale.insert(2115, "Ctrl+Alt+C".into());
+        assert!(apply_if_current(&mut stale, &initial, plan.next.clone()).is_err());
+        assert_eq!(stale.len(), 1);
+        let undo = plan_binding(&plan.next, 2010, "Ctrl+D").unwrap();
+        assert!(undo.next.is_empty());
+        let clear = plan_binding(&initial, 2191, "").unwrap();
+        assert_eq!(clear.next[&2191], "");
+        let reclaimed = plan_binding(&clear.next, 2191, "Ctrl+D").unwrap();
+        assert_eq!(reclaimed.next[&2010], "");
+        assert_eq!(reclaimed.next[&2191], "Ctrl+D");
+        for reserved in ["Ctrl+G", "Ctrl+Shift+F", "Ctrl+F4", "Alt+D", "Ctrl+A"] {
+            assert!(plan_binding(&initial, 2190, reserved).is_err(), "{reserved}");
+        }
+    }
+
     #[test]
     fn deletion_bindings_keep_the_permanent_flag_and_accept_reassignment() {
         let remove=bound_file_action(2190);

@@ -149,7 +149,7 @@ impl WindowState {
         let card = rect(layout.card);
         let outer = RectF::new(self.layout.nav_row.x as f32, self.layout.command_row.bottom() as f32,
             self.layout.nav_row.width as f32, (self.layout.top - self.layout.command_row.bottom()).max(0) as f32);
-        if crate::edition::THEMED && self.mica {
+        if crate::edition::themed() && self.mica {
             cv.clear_rect(outer);
             cv.fill(outer, color(self.palette.layer).with_alpha(0.18));
         } else { cv.fill(outer, color(self.palette.layer)); }

@@ -175,6 +175,7 @@ impl WindowState {
                 &String::from_utf16_lossy(&label[..length]),
             ) {
                 menu.invoke_verb(self.hwnd, verb, false)?;
+                post(self.hwnd, zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED, 0, 0);
                 return Ok(());
             }
         }

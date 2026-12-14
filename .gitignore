@@ -5,6 +5,7 @@
 # Per-user state is never part of source or release payloads.
 /data/
 /portable.flag
+/zsdesk-modules.ini
 /desktop-fences*.json
 /explorer-session*.json
 /shell-routing*.json

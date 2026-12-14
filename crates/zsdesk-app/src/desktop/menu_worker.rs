@@ -162,7 +162,11 @@ impl MenuPolicyCache{
             if cached_path==profile&&Some(*cached_stamp)==stamp{return (options.clone(),true);}
         }
         #[cfg(test)]{self.reads+=1;}
-        let loaded=crate::storage::load(profile).map(|session|crate::context_preferences::native(&session.ui.context_menu));
+        let loaded=crate::storage::load(profile).map(|session| {
+            let mut options = crate::context_preferences::native(&session.ui.context_menu);
+            options.color_scheme = session.ui.appearance.color_scheme;
+            options
+        });
         // Cache only one verified snapshot on this menu STA. Session navigation
         // can enlarge the profile substantially, but unchanged right-clicks
         // need only its metadata; cross-window preference edits invalidate it.

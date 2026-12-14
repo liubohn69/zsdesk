@@ -9,7 +9,7 @@ static BLANK_CONTEXTS:OnceLock<Mutex<HashMap<isize,usize>>>=OnceLock::new();
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Identity {pub source:usize,pub tab:u64,pub epoch:u64}
-pub(super) enum Intent {Action(usize),Wheel(i32),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
+pub(super) enum Intent {Action(usize),Wheel(i32),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
 struct Envelope {owner:isize,identity:Identity,intent:Intent}
 
 pub(super) fn post(owner:HWND,identity:Identity,intent:Intent)->bool {
@@ -267,6 +267,14 @@ impl WindowState {
         if self.identity_for_source(envelope.identity.source)!=Some(envelope.identity){return;}
         match envelope.intent {
             Intent::TransferMessage(message)=>self.show_message(message),
+            Intent::RevealResult(path) => {
+                if envelope.identity.source != self.browser_source { self.activate_pane(!self.active_pane_right); }
+                if self.browser_source != envelope.identity.source || self.session.active_tab().id != envelope.identity.tab
+                    || !matches!(self.current_location(), ShellLocation::Search { .. }) { return; }
+                if let Some(request) = navigation::reveal_result_request(&path) {
+                    unsafe { self.open_requested(request); }
+                }
+            }
             Intent::RenameChild(path)=>{
                 if envelope.identity.source!=self.browser_source{self.activate_pane(!self.active_pane_right);}
                 // Activating the validated source pane advances its epoch;

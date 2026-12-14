@@ -46,10 +46,11 @@ fn convert(items: &[MenuItemSpec], ids: &mut Vec<String>) -> Vec<FlyoutItem> {
                 result.push(FlyoutItem::Command { id: ids.len() - 1, label: label.clone(), enabled: *enabled, checked: *checked,
                     glyph: command_glyph(id).map(|(code, accent)| Glyph { code, accent }) });
             }
-            MenuItemSpec::Submenu { label, menu, enabled, .. } => {
+            MenuItemSpec::Submenu { id, label, menu, enabled } => {
                 let children = convert(&menu.items, ids);
                 if children.iter().any(|child| !matches!(child, FlyoutItem::Separator)) {
-                    result.push(FlyoutItem::Submenu { label: label.clone(), enabled: *enabled, glyph: None, items: children });
+                    let glyph = id.as_deref().and_then(command_glyph).map(|(code, accent)| Glyph { code, accent });
+                    result.push(FlyoutItem::Submenu { label: label.clone(), enabled: *enabled, glyph, items: children });
                 }
             }
             MenuItemSpec::Separator => result.push(FlyoutItem::Separator),
@@ -114,6 +115,15 @@ fn build_native(spec: &MenuSpec, ids: &mut Vec<String>) -> Option<HMENU> {
 mod tests {
     use super::*;
     use zsdesk_ui::menus::{entry, menu, submenu};
+
+    #[test]
+    fn category_glyph_keeps_the_original_command_ids() {
+        let mut ids = Vec::new();
+        let items = convert(&[submenu("Documents", vec![entry("A", "link-7", true, false)]).id("bookmark-category")], &mut ids);
+        assert_eq!(ids, ["link-7"]);
+        assert!(matches!(&items[0], FlyoutItem::Submenu { glyph: Some(Glyph { code, .. }), .. }
+            if *code == zsdesk_ui::theme::glyph::FOLDER));
+    }
 
     #[test]
     fn specs_convert_with_ids_glyphs_and_clean_separators() {

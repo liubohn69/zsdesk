@@ -49,6 +49,20 @@ pub(super) fn original(directory:PathBuf,ready:mpsc::Sender<isize>,kind:Selectio
         let item=unsafe{items.GetItemAt(index)}?;let raw=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}?;let path=unsafe{raw.to_string()};unsafe{CoTaskMemFree(Some(raw.0.cast()))};paths.push(PathBuf::from(path?));
     }Ok((paths,if with_filters{unsafe{dialog.GetFileTypeIndex()}?}else{0},false))
 }
+// A common dialog creates its shell view before all of its automation
+// elements. Use the same bounded initialization grace as the live bridge.
+fn settled_capabilities(window: HWND, part: &Parts, kind: SelectionKind, automation: &IUIAutomation)
+    -> std::result::Result<bool, capabilities::Preservation>
+{
+    let start = Instant::now();
+    loop {
+        match capabilities::inspect(window, part, kind, Some(automation)) {
+            Err(reason) if inspection_retry(reason, start, Instant::now()) => thread::sleep(Duration::from_millis(40)),
+            result => return result,
+        }
+    }
+}
+
 fn exercise(root:&Path)->Result<serde_json::Value>{
     unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}let _apartment=Apartment;
     let automation=dialog_automation()?;
@@ -79,7 +93,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
         }
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("original accept label")?;
         ensure!(dialog_kind(window,&part,Some(&automation))==Some(SelectionKind::Files),"file upload was not recognized as files: {accept}");
-        let capabilities = capabilities::inspect(window,&part,SelectionKind::Files,Some(&automation));
+        let capabilities = settled_capabilities(window, &part, SelectionKind::Files, &automation);
         ensure!(capabilities==Ok(false),"ordinary native file dialog was rejected: {capabilities:?}");
         let mut session=Session{source:guard::Identity::capture(window).context("source identity")?,name:part.name,types:part.types,kind:SelectionKind::Files,multiple:true,accept,token:1,picker:None,guard:None,early:None,worker:None,fallback:false};
         if !cancelled{if let Some(executable)=std::env::var_os("ZSDESK_GUARD_TEST_EXE"){
@@ -119,7 +133,7 @@ fn exercise(root:&Path)->Result<serde_json::Value>{
             }thread::sleep(Duration::from_millis(30));
         };
         let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text).context("folder accept label")?;
-        let capabilities = capabilities::inspect(window,&part,SelectionKind::Folders,Some(&automation));
+        let capabilities = settled_capabilities(window, &part, SelectionKind::Folders, &automation);
         ensure!(capabilities==Ok(false),"ordinary native folder dialog was rejected: {capabilities:?}");
         let mut session=Session{source:guard::Identity::capture(window).context("folder source identity")?,name:part.name,types:HWND::default(),kind:SelectionKind::Folders,multiple:false,accept,token:2,picker:None,guard:None,early:None,worker:None,fallback:false};
         if cancelled{session.finish(Outcome::Cancelled)?;}else{

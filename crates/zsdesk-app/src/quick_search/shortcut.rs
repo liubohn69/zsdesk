@@ -61,7 +61,9 @@ fn mode(hwnd: HWND, dialog: &Dialog, recording: bool) {
             "录制组合键"
         }),
     );
-    label(hwnd, HINT, tr(if recording { RECORDING } else { TYPING }));
+    label(hwnd, HINT, tr(if recording && dialog.local_label.is_some() {
+        "按组合键录制，按退格键清空，点“保存”生效。"
+    } else if recording { RECORDING } else { TYPING }));
     if let Ok(edit) = unsafe { GetDlgItem(Some(hwnd), FIELD) } {
         unsafe {
             SendMessageW(edit, EM_SETREADONLY, Some(WPARAM(recording as usize)), None);
@@ -177,8 +179,14 @@ unsafe extern "system" fn field(
             }
         }
         if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && !navigation(wp.0) {
+            if unsafe { (*state).local_label.is_some() } && !ctrl && !alt && !win && !shift && wp.0 == VK_BACK.0 as usize {
+                label(owner, FIELD, "");
+                label(owner, HINT, tr("点“保存”清除此快捷键。"));
+                return LRESULT(0);
+            }
             if unsafe { (*state).local_label.is_some() } && !ctrl && !alt && !win && wp.0 == VK_DELETE.0 as usize {
                 label(owner, FIELD, if shift { "Shift+Del" } else { "Del" });
+                label(owner, HINT, tr("点“保存”应用这个快捷键。"));
                 return LRESULT(0);
             }
             if let Some(result) = recorded_key(wp.0 as u32, ctrl, alt, shift, win) {

@@ -11,6 +11,7 @@ pub const WM_SHELL_NAVIGATION_FAILED: u32 = WM_APP + 0x214;
 /// flag that the receiver must reclaim with [`acknowledge_selection_changed`].
 pub const WM_SHELL_SELECTION_CHANGED: u32 = WM_APP + 0x215;
 pub const WM_SHELL_PICKER_ACCEPT: u32 = WM_APP + 0x216;
+pub const WM_QUICK_ACCESS_CHANGED: u32 = WM_APP + 0x217;
 
 /// Clears the coalescing flag carried by `WM_SHELL_SELECTION_CHANGED`.
 ///

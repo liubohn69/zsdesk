@@ -134,7 +134,7 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
 #[test]
 #[ignore="Requires --features themed and ZSDESK_NATIVE_TEST_OUTPUT; offscreen native Shell views, no input or activation"]
 fn native_large_icons_render_light_dark_without_black_placeholders()->Result<()>{
-    ensure!(crate::edition::THEMED,"run with --features themed");ensure!(!theme::high_contrast(),"normal light/dark renderer required");
+    ensure!(crate::edition::themed(),"run with --features themed");ensure!(!theme::high_contrast(),"normal light/dark renderer required");
     let output=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output required")?).join("native-large-icons");
     ensure!(output.is_absolute(),"absolute output required");fs::create_dir_all(&output)?;
     let foreground=unsafe{GetForegroundWindow()};unsafe{OleInitialize(None)}?;let _apartment=Apartment;let _scheme=Scheme;

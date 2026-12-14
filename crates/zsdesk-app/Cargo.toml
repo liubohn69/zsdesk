@@ -23,12 +23,12 @@ zsui = { path = "../../../zsui", default-features = false, features = ["button",
 
 [features]
 menu-visual-qa = ["zsdesk-windows/menu-visual-qa"]
-# Editions: standard, network, desktop, full, and a separate themed edition.
+# Historical update channels supply the default runtime module selection.
 default = ["network", "desktop"]
 network = []
 desktop = []
 desktop-box = ["desktop"]
-themed = ["network", "desktop"]
+themed = []
 
 [[example]]
 name = "desktop_probe"

@@ -64,7 +64,7 @@ pub fn load(path: &Path) -> Result<ExplorerSession> {
 
 pub fn default_session() -> ExplorerSession {
     let mut session = ExplorerSession::default();
-    if crate::edition::THEMED {
+    if crate::edition::themed() {
         session.ui.appearance.backdrop = zsdesk_core::model::explorer::BackdropStyle::Acrylic;
     }
     session
@@ -116,6 +116,18 @@ pub fn update_shared_ui<T>(path: &Path, edit: impl FnOnce(&mut zsdesk_core::mode
     save_unlocked(path, &session)?;
     Ok(value)
 }
+/// Initial discovery runs in the background and may finish after another
+/// window has already changed the application list. Never undo such a choice.
+pub(crate) fn seed_initial_extensions(path: &Path, ids: Vec<String>) -> Result<()> {
+    let _write = SAVE_LOCK.lock().map_err(|_| anyhow::anyhow!("会话保存锁异常"))?;
+    let mut session = load(path)?;
+    if session.ui.context_menu != Default::default() { return Ok(()); }
+    session.ui.context_menu.native_first_page_apps = ids;
+    save_unlocked(path, &session)?;
+    crate::context_preferences::publish(path, &session.ui.context_menu);
+    Ok(())
+}
+
 pub fn save_context_menu(path:&Path,options:&zsdesk_core::model::explorer::ContextMenuPreferences)->Result<()> {
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=load(path)?;session.ui.context_menu=options.clone();save_unlocked(path,&session)?;
@@ -184,6 +196,8 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
         next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
+        next.ui.open_folders_in_new_tab=saved.ui.open_folders_in_new_tab;
+        next.ui.file_size_unit=saved.ui.file_size_unit;
         next.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
         next.ui.navigation_show_network=saved.ui.navigation_show_network;
         next.ui.navigation_show_recycle_bin=saved.ui.navigation_show_recycle_bin;
@@ -260,6 +274,20 @@ mod tests {
     use super::*;
     use std::{sync::{Arc,Barrier},thread};
     use zsdesk_core::model::explorer::{ExplorerTab,ShellLocation};
+    #[test]
+    fn first_run_archivers_do_not_replace_later_menu_choices() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("zsdesk-extensions-{}-{}.json",
+            std::process::id(), SAVE_SERIAL.fetch_add(1, Ordering::Relaxed)));
+        save(&path, &default_session())?;
+        seed_initial_extensions(&path, vec!["pkg:zip".into()])?;
+        assert_eq!(load(&path)?.ui.context_menu.native_first_page_apps, ["pkg:zip"]);
+        update_shared_ui(&path, |ui| ui.context_menu.native_first_page_apps = vec!["pkg:user".into()])?;
+        seed_initial_extensions(&path, vec!["pkg:other".into()])?;
+        assert_eq!(load(&path)?.ui.context_menu.native_first_page_apps, ["pkg:user"]);
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
     #[test]
     fn stale_saves_keep_shared_input_and_tree_settings() -> Result<()> {
         let path=std::env::temp_dir().join(format!("zsdesk-shared-{}-{}.json",std::process::id(),SAVE_SERIAL.fetch_add(1,Ordering::Relaxed)));
@@ -441,6 +469,7 @@ mod tests {
         fs::write(&path,serde_json::to_vec(&legacy).unwrap()).unwrap();assert!(!load(&path).unwrap().ui.tab_selection_emphasis);
         assert!(toggle_tab_preference(&path, |ui| &mut ui.tab_selection_emphasis).unwrap());
         assert!(toggle_tab_preference(&path, |ui| &mut ui.right_click_close_tab).unwrap());
+        assert!(toggle_tab_preference(&path, |ui| &mut ui.open_folders_in_new_tab).unwrap());
         save_window_with_search(&path,&original,false,&original.ui.search_preferences()).unwrap();
         let saved=load(&path).unwrap();assert!(saved.ui.tab_selection_emphasis);assert_eq!(saved.tabs,original.tabs);
         assert_eq!(saved.ui.navigation_show_libraries,None);
@@ -451,6 +480,7 @@ mod tests {
         assert!(saved.ui.right_click_close_tab);
         assert!(!toggle_tab_preference(&path, |ui| &mut ui.tab_selection_emphasis).unwrap());
         assert!(load(&path).unwrap().ui.right_click_close_tab);
+        assert!(load(&path).unwrap().ui.open_folders_in_new_tab);
         assert!(!toggle_tab_preference(&path, |ui| &mut ui.right_click_close_tab).unwrap());
         fs::remove_file(path).unwrap();fs::remove_dir(root).unwrap();
     }

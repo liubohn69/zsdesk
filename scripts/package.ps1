@@ -189,6 +189,10 @@ try {
             'Settings: %APPDATA%\ZSDesk-DesktopBox. Files and folders remain in their original locations.',
             'Source and licenses: https://github.com/qiu7824/zsdesk')}
         $english -join "`r`n" | Set-Content -LiteralPath (Join-Path $stage 'README.en.txt') -Encoding utf8BOM
+        if (-not $definition.DesktopOnly) {
+            Add-Content -LiteralPath (Join-Path $stage '说明.txt') -Encoding utf8BOM -Value '安装器可分别启用网络、桌面格子和主题。各组件共用程序文件，设置保存在程序目录的 zsdesk-modules.ini。升级时保留该文件。'
+            Add-Content -LiteralPath (Join-Path $stage 'README.en.txt') -Encoding utf8BOM -Value 'Setup can enable Network, Desktop and Themes independently. The shared payload stays installed. Keep zsdesk-modules.ini when updating.'
+        }
         $files=[ordered]@{}
         foreach ($file in (Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName)) {
             if ($file.LastWriteTimeUtc.Year -lt 1980) { $file.LastWriteTimeUtc=[datetime]'1980-01-01T00:00:00Z' }

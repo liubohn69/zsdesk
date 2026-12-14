@@ -2,9 +2,11 @@
 //! any Win32 dependency, so placement and row layout are unit-testable.
 
 /// Transparent margin around a menu body that holds its drop shadow.
-pub const SHADOW_DIP: f32 = 14.0;
+pub const SHADOW_DIP: f32 = 8.0;
 /// Vertical offset of the shadow below the body.
-pub const SHADOW_OFFSET_DIP: f32 = 3.0;
+pub const SHADOW_OFFSET_DIP: f32 = 2.0;
+pub const SHADOW_LIGHT: f32 = 0.11;
+pub const SHADOW_DARK: f32 = 0.24;
 pub const RADIUS_DIP: f32 = 8.0;
 pub const PADDING_DIP: f32 = 4.0;
 /// Horizontal inset of the rounded hover plate from the body edge.

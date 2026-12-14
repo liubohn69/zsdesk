@@ -51,7 +51,8 @@ class LaunchProbe {
             File.WriteAllLines(record + ".tmp", new string[] {
                 info.ParentProcessId.ToInt64().ToString(),
                 args.Length == 0 ? "direct" : String.Join("|", args),
-                Directory.GetCurrentDirectory()
+                Directory.GetCurrentDirectory(),
+                File.ReadAllText(Path.Combine("Paks", "sample.txt"))
             });
             File.Move(record + ".tmp", record);
             return 0;
@@ -119,12 +120,18 @@ fn external_launches_are_parented_to_explorer_once() -> Result<()> {
     let output =
         std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("ZSDESK_NATIVE_TEST_OUTPUT")?;
     let fixture = tempfile::Builder::new()
-        .prefix("launch ownership ")
+        .prefix("launch 工作目录 ")
         .tempdir_in(output)?;
     let root = fixture.path();
     let program = build_probe(root)?;
     let working_dir = root.join("shortcut working directory");
     fs::create_dir(&working_dir)?;
+    for (base, value) in [(root, "direct"), (working_dir.as_path(), "via shortcut")] {
+        fs::create_dir(base.join("Paks"))?;
+        fs::write(base.join("Paks/sample.txt"), value)?;
+    }
+    let host_directory = std::env::current_dir()?;
+    ensure!(host_directory != root && host_directory != working_dir, "working directory fixture is not independent");
     unsafe { OleInitialize(None)? };
     struct Apartment;
     impl Drop for Apartment {
@@ -176,14 +183,13 @@ fn external_launches_are_parented_to_explorer_once() -> Result<()> {
             "probe parent {parent} differs from desktop Explorer {explorer}"
         );
         let kind = fields.next().context("missing launch arguments")?;
-        if kind == "via shortcut" {
-            ensure!(
-                Path::new(fields.next().context("missing working directory")?) == working_dir,
-                "shortcut working directory was lost"
-            );
-        }
+        let expected = if kind == "via shortcut" { working_dir.as_path() } else { root };
+        let actual = Path::new(fields.next().context("missing working directory")?);
+        ensure!(actual.canonicalize()? == expected.canonicalize()?, "wrong working directory for {kind}: {actual:?}");
+        ensure!(fields.next() == Some(kind), "relative Paks lookup failed for {kind}");
         kinds.push(kind);
     }
+    ensure!(std::env::current_dir()? == host_directory, "launch changed host process directory");
     kinds.sort_unstable();
     ensure!(
         kinds == ["direct", "direct", "via shortcut", "via shortcut"],

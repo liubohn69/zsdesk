@@ -47,13 +47,21 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo check --locked --release -p zsdesk-app --no-default-features --features themed
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo check --locked --release -p zsdesk-app --no-default-features --features network,desktop,themed
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo check --locked --release -p zsdesk-app --no-default-features --features desktop-box
           exit $LASTEXITCODE
+      - name: Check module selection and legacy upgrade presets
+        working-directory: zsdesk
+        shell: pwsh
+        run: ./scripts/test-modules.ps1 -Binary ./target/release/zsdesk-app.exe
       - name: Test theme and desktop-only editions
         working-directory: zsdesk
         shell: pwsh
         run: |
           cargo test --locked --release -p zsdesk-app --no-default-features --features themed
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release -p zsdesk-app --no-default-features --features network,desktop,themed
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --release -p zsdesk-app --no-default-features --features desktop-box
           exit $LASTEXITCODE

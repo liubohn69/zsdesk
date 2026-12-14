@@ -446,6 +446,10 @@ pub struct TabStyle {
     pub inactive_color: Option<[u8;3]>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileSizeUnit { #[default] System, Automatic, Megabytes, Gigabytes }
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExplorerUi {
@@ -464,6 +468,9 @@ pub struct ExplorerUi {
     pub pane_ratio: u16,
     pub double_click_close_tab: bool,
     pub right_click_close_tab: bool,
+    /// Open user-invoked folders in a new tab. History and picker navigation stay in place.
+    pub open_folders_in_new_tab: bool,
+    pub file_size_unit: FileSizeUnit,
     pub confirm_close_tab: bool,
     pub confirm_close_window: bool,
     pub double_click_blank_up: bool,
@@ -548,7 +555,7 @@ impl ExplorerUi{
 impl Default for ExplorerUi {
     fn default() -> Self {
         Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
-            double_click_close_tab:true, right_click_close_tab:false, mouse_gestures:true, everything_folder_sizes:false,
+            double_click_close_tab:true, right_click_close_tab:false, open_folders_in_new_tab:false, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             confirm_close_tab:false, confirm_close_window:false,
             close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
             show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),

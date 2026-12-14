@@ -70,6 +70,11 @@ impl WindowState {
             ACTION_CLOSE_SEARCH => unsafe { self.close_integrated_search() },
             ACTION_SEARCH_SETTINGS => unsafe { self.search_settings_menu() },
             ACTION_FOCUS_VIEW => { self.end_address_edit(); self.focus_view(); }
+            ACTION_SEARCH_FOCUSED => {
+                if !self.search_panel.open && unsafe { GetFocus() } == self.search_edit {
+                    unsafe { self.open_integrated_search(); }
+                }
+            }
             _ => if let Some(command) = Command::from_id(id as u16) { unsafe { self.execute(command); } },
         }
     }
@@ -325,6 +330,7 @@ impl WindowState {
     pub(super) fn mouse_down(&mut self, p: POINT) {
         let hit = self.chrome_hit(p.x, p.y);
         if hit != Hit::Address { self.end_address_edit(); }
+        self.address_press = None;
         self.pressed = Some(hit);
         if self.side_tabs_mouse_down(hit,p){return;}
         match hit {
@@ -346,6 +352,7 @@ impl WindowState {
             Hit::Splitter => { self.splitter_drag = Some((p.x, self.layout.tree.width)); unsafe { SetCapture(self.hwnd); } }
             Hit::PaneSplitter => {self.pane_splitter_drag=Some((p.x,self.session.ui.pane_ratio));unsafe{SetCapture(self.hwnd);}},
             Hit::PaneHeader(index)=>{self.activate_pane(index==1);self.focus_view();self.pressed=None;return;},
+            Hit::Address if self.arm_address_drag(p) => { unsafe { SetCapture(self.hwnd); } }
             Hit::Address if self.crumb_at(p.x, p.y).is_none() && !self.address_editing => { self.pressed = None; unsafe { self.focus_address(); } return; }
             Hit::Search => { self.pressed = None; unsafe { self.open_integrated_search(); } return; }
             Hit::SearchPanel(_) => unsafe { let _ = SetCapture(self.hwnd); },
@@ -357,6 +364,7 @@ impl WindowState {
 
     pub(super) fn mouse_up(&mut self, p: POINT) {
         let pressed = self.pressed.take();
+        let address_press = self.address_press.take();
         let had_capture = unsafe { GetCapture() } == self.hwnd;
         if self.side_tabs_mouse_up(had_capture){return;}
         if let Some(drag)=self.bookmark_drag.take(){
@@ -383,6 +391,10 @@ impl WindowState {
         let hit = self.chrome_hit(p.x, p.y);
         if let Some(row) = self.row_of(hit) { self.invalidate_rect(row); }
         if pressed != Some(hit) { return; }
+        if let Some(press) = address_press {
+            if !had_capture || !press.matches(self, p) { return; }
+            if press.icon() { unsafe { self.focus_address(); } return; }
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         match hit {
             Hit::TabClose(i) => unsafe { self.close_tab(i) },
@@ -512,7 +524,7 @@ impl WindowState {
                 self.open_chevron = None;
                 self.invalidate_rect(self.layout.nav_row);
                 if let Some(n) = choice.and_then(|c| c.strip_prefix('c').and_then(|n| n.parse::<usize>().ok())) {
-                    if let Some(child) = children.get(n) { unsafe { self.navigate_to(child.location.clone()); } }
+                    if let Some(child) = children.get(n) { unsafe { self.open_folder(child.location.clone(), false); } }
                 }
             }
             CrumbPart::Overflow => {
@@ -623,6 +635,7 @@ impl WindowState {
         };
         let anchor = self.layout.command_rect(CommandId::View);
         let mut menu = menus::view_menu(mode, icon, show);
+        menu.items.push(size_units::menu(self.session.ui.file_size_unit));
         if mode == 4 && !self.columns.active {
             let mut columns=Vec::new();
             if let Some((modified,created))=self.browser.as_ref().and_then(|browser|browser.date_columns()){
@@ -639,6 +652,13 @@ impl WindowState {
         }
         let choice = popup(self.hwnd, &menu, anchor);
         match choice.as_deref() {
+            Some(id) if size_units::choice(id).is_some() => {
+                let unit = size_units::choice(id).unwrap();
+                match storage::update_shared_ui(&self.config_path, |ui| ui.file_size_unit = unit) {
+                    Ok(()) => { self.sync_size_unit(unit); self.publish_input_preferences(); }
+                    Err(error) => self.show_message(error.to_string()),
+                }
+            }
             Some("column-choose")=>{
                 if let Some(browser)=&self.browser {
                     match super::detail_columns::choose(self.hwnd,browser,self.dark){
@@ -764,7 +784,7 @@ impl WindowState {
 
     unsafe fn more_menu(&mut self) {
         let anchor = self.layout.command_rect(CommandId::More);
-        let mut spec=menus::more_menu(self.view_status.selected > 0, crate::edition::NETWORK);
+        let mut spec=menus::more_menu(self.view_status.selected > 0, crate::edition::network());
         let overflow=self.layout.overflow_commands.clone();
         if !overflow.is_empty() {
             let selected=self.view_status.selected>0;
@@ -834,17 +854,17 @@ impl WindowState {
                 self.shell_result(r);
             }
             Some("options") => open_folder_options(),
-            Some("map-drive") if crate::edition::NETWORK => {
+            Some("map-drive") if crate::edition::network() => {
                 use windows::Win32::NetworkManagement::WNet::{WNetConnectionDialog, RESOURCETYPE_DISK};
                 let _ = unsafe { WNetConnectionDialog(hwnd, RESOURCETYPE_DISK.0) };
                 if matches!(self.current_location(), ShellLocation::ThisPc) { unsafe { self.execute(Command::Refresh); } }
             }
-            Some("disconnect-drive") if crate::edition::NETWORK => {
+            Some("disconnect-drive") if crate::edition::network() => {
                 use windows::Win32::NetworkManagement::WNet::{WNetDisconnectDialog, RESOURCETYPE_DISK};
                 let _ = unsafe { WNetDisconnectDialog(Some(hwnd), RESOURCETYPE_DISK.0) };
                 if matches!(self.current_location(), ShellLocation::ThisPc) { unsafe { self.execute(Command::Refresh); } }
             }
-            Some("add-netplace") if crate::edition::NETWORK => {
+            Some("add-netplace") if crate::edition::network() => {
                 // System wizard for network locations (SMB shares, FTP sites, WebDAV).
                 if std::process::Command::new("rundll32.exe").args(["shwebsvc.dll,AddNetPlaceRunDll"]).spawn().is_err() {
                     self.show_message(zsdesk_core::i18n::text("无法打开“添加网络位置”向导").into());
@@ -873,7 +893,7 @@ impl WindowState {
         use zsdesk_windows::integration::{self, Integration};
         let state = menus::AppMenuState {
             forward_unhandled_windows:self.session.ui.forward_unhandled_windows,
-            desktop_running: crate::edition::DESKTOP.then(desktop_host_running),
+            desktop_running: crate::edition::desktop().then(desktop_host_running),
             integration: match integration::current() { Integration::Off => 0, Integration::ContextMenu => 1, Integration::Default => 2 },
             modern_menu_unavailable: false,
         };
@@ -881,7 +901,7 @@ impl WindowState {
         let mut menu_ui=self.session.ui.clone();
         if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;}
         menu_ui.navigation_auto_expand=Some(self.navigation_auto_expand());
-        let mut spec=menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::THEMED);
+        let mut spec=menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::themed());
         local_keys::update_menu(&mut spec,&menu_ui.local_shortcuts);
         spec
     }
@@ -900,7 +920,7 @@ impl WindowState {
             }
             return true;
         }
-        if id.starts_with("appearance-") { if crate::edition::THEMED || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); } return true; }
+        if id.starts_with("appearance-") { if crate::edition::themed() || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); } return true; }
         if id=="integration-file-dialog-takeover" {
             self.toggle_file_dialog_takeover();return true;
         }
@@ -917,7 +937,7 @@ impl WindowState {
 
     unsafe fn app_menu(&mut self) {
         self.sync_search_preferences();
-        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.startup_location=saved.ui.startup_location;
+        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.open_folders_in_new_tab=saved.ui.open_folders_in_new_tab;self.session.ui.startup_location=saved.ui.startup_location;
             self.session.ui.confirm_close_tab=saved.ui.confirm_close_tab;
             self.session.ui.confirm_close_window=saved.ui.confirm_close_window;
             self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
@@ -994,7 +1014,7 @@ impl WindowState {
                 }
             },
             Some(id) if id.starts_with("custom-command-") => self.custom_command_action(&id["custom-command-".len()..]),
-            Some(id) if id.starts_with("appearance-") => if crate::edition::THEMED || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); },
+            Some(id) if id.starts_with("appearance-") => if crate::edition::themed() || id.starts_with("appearance-color-") { self.apply_appearance_choice(id); },
             Some(id) if id.starts_with("context-menu-") || id.starts_with("context-action-") => {
                 if menus::apply_context_menu_setting(&mut self.session.ui.context_menu,id){
                     if !self.persist_context_menu(){return;}
@@ -1076,6 +1096,7 @@ impl WindowState {
         let _=unsafe{EnumWindows(Some(each),LPARAM(&target as*const Target as isize))};
     }
     pub(super) fn sync_tree_input(&mut self, ui: &zsdesk_core::model::explorer::ExplorerUi) {
+        self.sync_size_unit(ui.file_size_unit);
         let old = &mut self.session.ui;
         let rebuild = old.navigation_show_network != ui.navigation_show_network
             || old.navigation_show_recycle_bin != ui.navigation_show_recycle_bin
@@ -1087,6 +1108,7 @@ impl WindowState {
         old.navigation_auto_expand = ui.navigation_auto_expand;
         old.mouse_gestures = ui.mouse_gestures;
         old.double_click_close_tab = ui.double_click_close_tab;
+        old.open_folders_in_new_tab = ui.open_folders_in_new_tab;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
         if rebuild { self.rebuild_navigation_tree(); }
         else if expand && self.pending.is_none() && !matches!(self.current_location(), ShellLocation::Search{..}) {
@@ -1182,9 +1204,10 @@ impl WindowState {
             }
             return;
         }
-        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab" | "confirm-close-tab" | "confirm-close-window") {
+        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab" | "open-folders-new-tab" | "confirm-close-tab" | "confirm-close-window") {
             let field: fn(&mut zsdesk_core::model::explorer::ExplorerUi) -> &mut bool = match id {
                 "right-click-close-tab" => |ui| &mut ui.right_click_close_tab,
+                "open-folders-new-tab" => |ui| &mut ui.open_folders_in_new_tab,
                 "confirm-close-tab" => |ui| &mut ui.confirm_close_tab,
                 "confirm-close-window" => |ui| &mut ui.confirm_close_window,
                 _ => |ui| &mut ui.tab_selection_emphasis,
@@ -1269,6 +1292,7 @@ impl WindowState {
     }
 
     fn launch_desktop(&mut self, extra: &[String]) {
+        if !crate::edition::desktop() { return; }
         let Ok(exe) = std::env::current_exe() else { return };
         let mut command = std::process::Command::new(exe);
         command.arg("--desktop").args(extra);

@@ -17,6 +17,19 @@
 #define HasDesktop 1
 #endif
 #if Edition == "desktop-box"
+#define DefaultModules 2
+#elif Edition == "themed"
+#define DefaultModules 15
+#elif Edition == "desktop"
+#define DefaultModules 3
+#elif Edition == "network"
+#define DefaultModules 5
+#elif Edition == "standard"
+#define DefaultModules 1
+#else
+#define DefaultModules 7
+#endif
+#if Edition == "desktop-box"
 #define ProductAppId "{{A5AF6D62-4581-458B-9CC4-215C078FDDB6}"
 #define ProductName "ZSDesk 桌面盒子"
 #define ProductDirectory "ZSDeskDesktopBox"
@@ -44,6 +57,11 @@
 #endif
 
 [Setup]
+#ifdef ModuleSmokeTest
+Uninstallable=no
+CreateUninstallRegKey=no
+UsePreviousTasks=no
+#endif
 AppId={#ProductAppId}
 AppName={#ProductName}
 AppVersion={#MyAppVersion}
@@ -55,7 +73,11 @@ AppUpdatesURL=https://github.com/qiu7824/zsdesk/releases
 DefaultDirName={localappdata}\Programs\{#ProductDirectory}
 DefaultGroupName={#ProductName}
 AllowNoIcons=yes
+#ifdef ModuleSmokeTest
+UsePreviousAppDir=no
+#else
 UsePreviousAppDir=yes
+#endif
 DisableWelcomePage=yes
 DisableReadyPage=yes
 DisableProgramGroupPage=yes
@@ -76,7 +98,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 SetupIconFile=..\..\crates\zsdesk-app\resources\zsdesk.ico
 UninstallDisplayIcon={app}\ZSDesk.exe
+#ifdef ModuleSmokeTest
+CloseApplications=no
+#else
 CloseApplications=yes
+#endif
 CloseApplicationsFilter=ZSDesk.exe
 RestartApplications=no
 ShowLanguageDialog=auto
@@ -99,6 +125,7 @@ Source: "setup-button-2x.bmp"; Flags: dontcopy
 Source: "{#SourceDir}\ZSDesk.exe"; DestName: "ZSDesk-update-helper.exe"; Flags: dontcopy
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "ZSDeskWindowHook-*.dll"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\ZSDeskWindowHook-*.dll"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "{tmp}\zsdesk-modules.ini"; DestDir: "{app}"; Flags: external ignoreversion; ExternalSize: 64
 
 [InstallDelete]
 ; ZSDesk.exe links the C/C++ runtime statically; earlier versions installed these DLLs beside it.
@@ -106,17 +133,34 @@ Type: files; Name: "{app}\msvcp140.dll"
 Type: files; Name: "{app}\vcruntime140.dll"
 Type: files; Name: "{app}\vcruntime140_1.dll"
 
+#ifndef ModuleSmokeTest
 [Icons]
 Name: "{group}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModelID: "{#ProductModelId}"; Check: not WizardNoIcons
 Name: "{autodesktop}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModelID: "{#ProductModelId}"; Tasks: desktopicon; Check: not WizardNoIcons
-#if (Int(HasDesktop) != 0) && (Edition != "desktop-box")
-Name: "{group}\{cm:Fences}"; Filename: "{app}\ZSDesk.exe"; Parameters: "--desktop"; Check: not WizardNoIcons
+#if Edition != "desktop-box"
+Name: "{group}\{cm:Fences}"; Filename: "{app}\ZSDesk.exe"; Parameters: "--desktop"; Check: InstallFenceShortcut
 #endif
 
 [Run]
 Filename: "{app}\ZSDesk.exe"; Description: "{cm:LaunchProgram,ZSDesk}"; Flags: nowait postinstall skipifsilent
 
+#endif
+
 [CustomMessages]
+chinesesimp.CoreModule=文件管理、搜索和预览
+english.CoreModule=Files, search and preview
+chinesesimp.DesktopModule=桌面格子
+english.DesktopModule=Desktop fences
+chinesesimp.NetworkModule=网络访问
+english.NetworkModule=Network
+chinesesimp.ThemeModule=主题和窗口材质
+english.ThemeModule=Themes and materials
+chinesesimp.BoxModule=仅使用桌面格子
+english.BoxModule=Desktop fences only
+chinesesimp.ModuleNote=勾选要启用的功能。各组件共用程序文件，取消勾选不会减小安装体积。
+english.ModuleNote=Choose which features to enable. All options use the same files and disk space.
+chinesesimp.ModuleFailed=无法读取或保存组件选择。请检查安装目录和组件清单，原安装将保留。
+english.ModuleFailed=Cannot read or save component choices. Check the installation folder and module list. The previous installation is unchanged.
 chinesesimp.Fences=ZSDesk 桌面格子
 english.Fences=ZSDesk Desktop Fences
 chinesesimp.Options=选择安装位置
@@ -171,7 +215,7 @@ english.RestoreFailed=System integration could not be restored. Uninstall stoppe
 [Code]
 const
   SurfaceWidth = 520;
-  SurfaceHeight = 440;
+  SurfaceHeight = 494;
   MutedColor = $00706964;
 
 var
@@ -192,12 +236,109 @@ var
   LoginFolder: String;
   OriginalLogin: Integer;
   HelperReady: Boolean;
+  CoreModule, DesktopModule, NetworkModule, ThemeModule, BoxModule: TNewCheckBox;
+  ModuleNote: TNewStaticText;
+  ModuleFolder: String;
+  OriginalModules, StagedModules: Integer;
+  LoadingModules: Boolean;
 
 procedure ExtractUpdateHelper;
 begin
   if HelperReady then Exit;
   ExtractTemporaryFile('ZSDesk-update-helper.exe');
   HelperReady := True;
+end;
+
+function ModuleBits: Integer;
+begin
+  if BoxModule.Checked then begin
+    Result := 2;
+    Exit;
+  end;
+  Result := 1;
+  if DesktopModule.Checked then Result := Result + 2;
+  if NetworkModule.Checked then Result := Result + 4;
+  if ThemeModule.Checked then Result := Result + 8;
+end;
+
+function InstallFenceShortcut: Boolean;
+begin
+  Result := (not WizardNoIcons) and (ModuleBits <> 2) and ((ModuleBits and 2) <> 0);
+end;
+
+procedure ModulesChanged(Sender: TObject);
+var
+  OnlyDesktop: Boolean;
+begin
+  if LoadingModules then Exit;
+  LoadingModules := True;
+  OnlyDesktop := BoxModule.Checked;
+  CoreModule.Checked := not OnlyDesktop;
+  if OnlyDesktop then begin
+    DesktopModule.Checked := True;
+    NetworkModule.Checked := False;
+    ThemeModule.Checked := False;
+  end;
+  DesktopModule.Enabled := not OnlyDesktop;
+  NetworkModule.Enabled := not OnlyDesktop;
+  ThemeModule.Enabled := not OnlyDesktop;
+  if MainLogin <> nil then begin
+    MainLogin.Enabled := (not OnlyDesktop) and (OriginalLogin >= 0);
+    if OnlyDesktop then MainLogin.Checked := False;
+  end;
+  if FencesLogin <> nil then begin
+    FencesLogin.Enabled := DesktopModule.Checked and (OriginalLogin >= 0);
+    if not DesktopModule.Checked then FencesLogin.Checked := False;
+  end;
+  LoadingModules := False;
+end;
+
+procedure LoadModules(Folder: String);
+var
+  Bits, ExitCode: Integer;
+  Quoted: String;
+  Installed: Boolean;
+begin
+  Folder := RemoveBackslashUnlessRoot(ExpandFileName(Folder));
+  if (CompareText(Folder, ModuleFolder) = 0) and (OriginalModules >= 0) then Exit;
+  ModuleFolder := Folder;
+  Bits := {#DefaultModules};
+  Installed := FileExists(AddBackslash(Folder) + 'ZSDesk.exe');
+  if (not Installed) and (OriginalModules > 0) then begin
+#if Edition != "desktop-box"
+    BoxModule.Enabled := True;
+#endif
+    { Moving to an empty folder must not discard options already checked. }
+    Exit;
+  end;
+  if Installed then begin
+    ExtractUpdateHelper;
+    Quoted := Folder;
+    if Copy(Folder, Length(Folder), 1) = '\' then Quoted := Folder + '\';
+    if not Exec(ExpandConstant('{tmp}\ZSDesk-update-helper.exe'),
+      '--installer-modules-status "' + Quoted + '"', ExpandConstant('{tmp}'),
+      SW_HIDE, ewWaitUntilTerminated, ExitCode) then ExitCode := -1;
+    if (ExitCode < 32) or (ExitCode > 47) then begin
+      OriginalModules := -1;
+      Exit;
+    end;
+    if ExitCode > 32 then Bits := ExitCode - 32;
+  end;
+#if Edition == "desktop-box"
+  if Bits <> 2 then begin OriginalModules := -1; Exit; end;
+  BoxModule.Enabled := False;
+#else
+  { Do not strand live file associations or a search login task during upgrades. }
+  BoxModule.Enabled := (not Installed) or (Bits = 2);
+#endif
+  OriginalModules := Bits;
+  LoadingModules := True;
+  BoxModule.Checked := Bits = 2;
+  DesktopModule.Checked := (Bits and 2) <> 0;
+  NetworkModule.Checked := (Bits and 4) <> 0;
+  ThemeModule.Checked := (Bits and 8) <> 0;
+  LoadingModules := False;
+  ModulesChanged(nil);
 end;
 
 procedure LoadLoginChoices(Sender: TObject);
@@ -209,6 +350,7 @@ begin
   Folder := Trim(Location.Text);
   if (Folder = '') or (Pos('"', Folder) <> 0) then Exit;
   Folder := RemoveBackslashUnlessRoot(ExpandFileName(Folder));
+  LoadModules(Folder);
   if CompareText(Folder, LoginFolder) = 0 then Exit;
   LoginFolder := Folder;
   Bits := 16;
@@ -231,6 +373,7 @@ begin
     FencesLogin.Checked := FencesLogin.Enabled and ((OriginalLogin and 2) <> 0);
   end;
   LoginNotice.Visible := Expanded and (OriginalLogin < 0);
+  ModulesChanged(nil);
 end;
 
 function LoginChoice(Box: TNewCheckBox; Bit: Integer): String;
@@ -259,6 +402,23 @@ var
   ExitCode: Integer;
 begin
   Result := '';
+  LoadModules(ExpandConstant('{app}'));
+  if OriginalModules < 0 then begin
+    Result := CustomMessage('ModuleFailed');
+    Exit;
+  end;
+  if StagedModules <> ModuleBits then begin
+    ExtractUpdateHelper;
+    if FileExists(ExpandConstant('{tmp}\zsdesk-modules.ini')) then
+      DeleteFile(ExpandConstant('{tmp}\zsdesk-modules.ini'));
+    if not Exec(ExpandConstant('{tmp}\ZSDesk-update-helper.exe'),
+      '--installer-stage-modules "' + ExpandConstant('{tmp}') + '" ' + IntToStr(ModuleBits),
+      ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then begin
+      Result := CustomMessage('ModuleFailed');
+      Exit;
+    end;
+    StagedModules := ModuleBits;
+  end;
   if FileExists(ExpandConstant('{app}\ZSDesk.exe')) then
   begin
     ExtractUpdateHelper;
@@ -355,34 +515,54 @@ var
 begin
   OnLanding := PageID = Landing.ID;
   OptionsVisible := OnLanding and Expanded;
-  if OptionsVisible then begin
-    Place(Logo, 228, 14, 64, 64);
-    Place(Brand, 20, 82, 480, 41);
-    Place(EditionLabel, 24, 124, 472, 21);
-    PlaceAction(Other, 151, 24);
+  if OnLanding then begin
+    if OptionsVisible then begin
+      Place(Logo, 112, 16, 56, 56);
+      Place(Brand, 168, 12, 224, 40);
+      Place(EditionLabel, 165, 54, 230, 21);
+      Row := 94;
+    end else begin
+      Place(Logo, 220, 24, 80, 80);
+      Place(Brand, 20, 112, 480, 40);
+      Place(EditionLabel, 24, 155, 472, 21);
+      Row := 195;
+    end;
+    Place(CoreModule, 50, Row, 234, 23);
+    Place(DesktopModule, 292, Row, 184, 23);
+    Place(NetworkModule, 50, Row + 28, 234, 23);
+    Place(ThemeModule, 292, Row + 28, 210, 23);
+    Place(BoxModule, 50, Row + 56, 424, 23);
+    Place(ModuleNote, 36, Row + 83, 448, 39);
+    PlaceAction(Other, Row + 124, 24);
   end else begin
     Place(Logo, 204, 60, 112, 112);
     Place(Brand, 20, 194, 480, 41);
     Place(EditionLabel, 24, 235, 472, 21);
-    if OnLanding then PlaceAction(Other, 270, 24) else PlaceAction(Other, 402, 24);
+    PlaceAction(Other, 454, 24);
   end;
-  Place(Location, 70, 185, 290, 26);
-  Place(Browse, 368, 184, 82, 28);
-  Place(Shortcut, 70, 221, 380, 23);
-  Row := 248;
+  CoreModule.Visible := OnLanding;
+  DesktopModule.Visible := OnLanding;
+  ThemeModule.Visible := OnLanding;
+  NetworkModule.Visible := OnLanding;
+  BoxModule.Visible := OnLanding;
+  ModuleNote.Visible := OnLanding;
+  Place(Location, 50, 253, 324, 26);
+  Place(Browse, 382, 252, 88, 28);
+  Place(Shortcut, 50, 289, 424, 23);
+  Row := 316;
   if MainLogin <> nil then begin
-    Place(MainLogin, 70, Row, 380, 23);
+    Place(MainLogin, 50, Row, 424, 23);
     MainLogin.Visible := OptionsVisible;
     Row := Row + 27;
   end;
   if FencesLogin <> nil then begin
-    Place(FencesLogin, 70, Row, 380, 23);
+    Place(FencesLogin, 50, Row, 424, 23);
     FencesLogin.Visible := OptionsVisible;
     Row := Row + 27;
   end;
   Place(LoginNotice, 30, Row, 460, 36);
   LoginNotice.Visible := OptionsVisible and (OriginalLogin < 0);
-  PlaceAction(Primary, 348, 44);
+  if OptionsVisible then PlaceAction(Primary, 420, 44) else PlaceAction(Primary, 380, 44);
   Place(Status, 30, 276, 460, 26);
   Place(Progress, 110, 308, 300, 6);
   Location.Visible := OptionsVisible;
@@ -485,9 +665,18 @@ begin
 #if Edition != "desktop-box"
   MainLogin := LoginCheckBox('MainLogin');
 #endif
-#if Int(HasDesktop) != 0
   FencesLogin := LoginCheckBox('FencesLogin');
-#endif
+  CoreModule := LoginCheckBox('CoreModule');
+  CoreModule.Enabled := False;
+  DesktopModule := LoginCheckBox('DesktopModule');
+  NetworkModule := LoginCheckBox('NetworkModule');
+  ThemeModule := LoginCheckBox('ThemeModule');
+  BoxModule := LoginCheckBox('BoxModule');
+  DesktopModule.OnClick := @ModulesChanged;
+  BoxModule.OnClick := @ModulesChanged;
+  ModuleNote := LabelOnSurface(9, MutedColor);
+  ModuleNote.Caption := CustomMessage('ModuleNote');
+  ModuleNote.WordWrap := True;
   LoginNotice := LabelOnSurface(9, MutedColor);
   LoginNotice.Caption := CustomMessage('LoginUnavailable');
   LoginNotice.WordWrap := True;
@@ -516,7 +705,7 @@ begin
       Exit;
     end;
     WizardForm.DirEdit.Text := Folder;
-    if Expanded or (LoginFolder <> '') then LoadLoginChoices(nil);
+    LoadLoginChoices(nil);
     if Shortcut.Checked then WizardSelectTasks('desktopicon') else WizardSelectTasks('!desktopicon');
   end;
 end;
@@ -527,6 +716,7 @@ begin
   if not Surface.Visible then Exit;
   if (CurPageID = Landing.ID) and not Loaded then begin
     Location.Text := WizardDirValue;
+    LoadModules(Location.Text);
     Shortcut.Checked := WizardIsTaskSelected('desktopicon');
     Loaded := True;
   end;

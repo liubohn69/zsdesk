@@ -38,7 +38,7 @@ fn dropdown_items(bookmarks:&[Bookmark],root:Option<u64>)->Vec<MenuItemSpec>{
             let label=b.display_name.replace('&',"&&");
             if !b.is_folder{items.push(entry(&label,&format!("link-{}",b.id),true,false));}
             else if depth==6{items.push(entry(&label,&format!("level-{}",b.id),true,false));}
-            else{items.push(submenu(&label,level(children,Some(b.id),depth+1)));}
+            else{items.push(submenu(&label,level(children,Some(b.id),depth+1)).id("bookmark-category"));}
         }
         if items.is_empty(){items.push(entry(zsdesk_core::i18n::text("此分类为空"),"empty",false,false));}
         items.push(MenuItemSpec::Separator);
@@ -136,10 +136,22 @@ impl WindowState {
             if new_tab{unsafe{self.open_bookmark_folder_tabs(index);}}else{unsafe{self.bookmark_dropdown(Some(bookmark.id),self.bookmark_rect(index));}}return;
         }
         if bookmark.is_folder{self.session.bookmarks[index].collapsed=!bookmark.collapsed;self.save();unsafe{self.rebuild_bookmarks();}return;}
-        if let ShellLocation::Path(path) = &bookmark.target {
-            if path.is_file() { unsafe { open_path(self.hwnd, path); } return; }
-        }
-        if new_tab { unsafe { self.new_tab(bookmark.target); } } else { unsafe { self.navigate_to(bookmark.target); } }
+        // A bookmark may be the .lnk itself, including a shortcut to a UNC
+        // share. ShellExecute on that file starts another registered window.
+        let target = match bookmark.target {
+            ShellLocation::Path(path) => {
+                if let Some(folder) = zsdesk_windows::shell::shortcut_folder(&path) {
+                    folder
+                } else if path.is_file() {
+                    unsafe { open_path(self.hwnd, &path); }
+                    return;
+                } else {
+                    ShellLocation::Path(path)
+                }
+            }
+            location => location,
+        };
+        if new_tab { unsafe { self.new_tab(target); } } else { unsafe { self.open_folder(target, false); } }
     }
     /// Opens every folder of a category (nested ones included) as new tabs;
     /// file links are skipped so a category never launches programs.
@@ -150,11 +162,20 @@ impl WindowState {
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop=cancel.clone();
         let worker=std::thread::Builder::new().name("zsdesk-bookmark-folders".into()).spawn(move || {
+            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             let mut targets=Vec::new();
             for link in links {
-                if stop.load(std::sync::atomic::Ordering::Acquire) { return; }
-                if link.as_path().is_none_or(|path|path.is_dir()) { targets.push(link); }
+                if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
+                if link.as_path().is_none_or(|path|path.is_dir()) {
+                    targets.push(link);
+                } else if initialized {
+                    if let Some(folder) = link.as_path().and_then(zsdesk_windows::shell::shortcut_folder) {
+                        targets.push(folder);
+                    }
+                }
             }
+            if initialized { unsafe { CoUninitialize(); } }
             let _=send.send(targets);
         });
         if let Err(e)=worker { self.show_message(e.to_string());return; }
@@ -450,7 +471,7 @@ mod dropdown_tests{
         let mut folder=Bookmark::folder(15,"A&B".into(),None);folder.collapsed=true;
         let bookmarks=vec![folder,Bookmark::folder(27,"内部".into(),Some(15)),Bookmark::link(90,"file".into(),ShellLocation::ThisPc,Some(27)),Bookmark::link(42,"同名".into(),ShellLocation::ThisPc,None)];
         let items=dropdown_items(&bookmarks,None);
-        let MenuItemSpec::Submenu{label,menu,..}=&items[0]else{panic!("category")};assert_eq!(label,"A&&B");
+        let MenuItemSpec::Submenu{id,label,menu,..}=&items[0]else{panic!("category")};assert_eq!(label,"A&&B");assert_eq!(id.as_deref(),Some("bookmark-category"));
         let MenuItemSpec::Submenu{menu:inner,..}=&menu.items[0]else{panic!("nested category")};
         assert!(matches!(&inner.items[0],MenuItemSpec::Command{command:zsdesk_ui::menus::UiCommand::Custom{id,..},..} if id=="link-90"));
         assert!(matches!(&items[1],MenuItemSpec::Command{command:zsdesk_ui::menus::UiCommand::Custom{id,..},..} if id=="link-42"));

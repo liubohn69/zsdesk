@@ -80,9 +80,9 @@ fn palette(dark:bool)->Palette{
             disabled:color(COLOR_GRAYTEXT),hover:color(COLOR_HIGHLIGHT),pressed:color(COLOR_HIGHLIGHT),divider:color(COLOR_MENUTEXT),ink:color(COLOR_MENUTEXT),accent:color(COLOR_MENUTEXT),shadow:0.};
     }
     if dark{Palette{background:Color::rgba8(44,44,44,255),border:Color::rgba8(255,255,255,23),text:Color::rgba8(255,255,255,255),
-        secondary:Color::rgba8(255,255,255,197),disabled:Color::rgba8(255,255,255,93),hover:Color::rgba8(255,255,255,15),pressed:Color::rgba8(255,255,255,10),divider:Color::rgba8(255,255,255,21),ink:Color::rgba8(222,222,222,255),accent:Color::rgba8(96,205,255,255),shadow:0.34}}
+        secondary:Color::rgba8(255,255,255,197),disabled:Color::rgba8(255,255,255,93),hover:Color::rgba8(255,255,255,15),pressed:Color::rgba8(255,255,255,10),divider:Color::rgba8(255,255,255,21),ink:Color::rgba8(222,222,222,255),accent:Color::rgba8(96,205,255,255),shadow: geometry::SHADOW_DARK}}
     else{Palette{background:Color::rgba8(252,252,252,255),border:Color::rgba8(0,0,0,16),text:Color::rgba8(0,0,0,228),
-        secondary:Color::rgba8(0,0,0,158),disabled:Color::rgba8(0,0,0,92),hover:Color::rgba8(0,0,0,11),pressed:Color::rgba8(0,0,0,16),divider:Color::rgba8(0,0,0,18),ink:Color::rgba8(85,85,85,255),accent:Color::rgba8(0,120,212,255),shadow:0.16}}
+        secondary:Color::rgba8(0,0,0,158),disabled:Color::rgba8(0,0,0,92),hover:Color::rgba8(0,0,0,11),pressed:Color::rgba8(0,0,0,16),divider:Color::rgba8(0,0,0,18),ink:Color::rgba8(85,85,85,255),accent:Color::rgba8(0,120,212,255),shadow: geometry::SHADOW_LIGHT}}
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum Action{Cut,Copy,Rename,Share,Delete}
@@ -270,7 +270,7 @@ fn variant_rows(provider:&Provider,menu:HMENU,items:&mut [Item],label:Option<&st
     if let Some(key)=label{
         let mut captions=std::collections::HashMap::<String,usize>::new();
         for item in items{
-            item.hidden=item.kind!=RowKind::Item||item.owner_draw||item.bitmap==HBMMENU_CALLBACK||item.label.to_lowercase()!=key;
+            item.hidden=item.kind!=RowKind::Item||item.owner_draw||item.label.to_lowercase()!=key;
             item.action=None;
             if item.hidden{continue;}
             let verb=super::canonical_verb(&provider.context,item.id).unwrap_or_default();
@@ -291,7 +291,9 @@ fn variant_rows(provider:&Provider,menu:HMENU,items:&mut [Item],label:Option<&st
     if !compact{return;}
     let mut groups=std::collections::HashMap::<String,Vec<usize>>::new();
     for (index,item) in items.iter().enumerate(){
-        if item.kind==RowKind::Item&&!item.label.is_empty()&&!item.owner_draw&&item.bitmap!=HBMMENU_CALLBACK{
+        // Callback bitmaps supply only the icon. The text and command ID
+        // remain ours to group, unlike fully owner-drawn menu rows.
+        if item.kind==RowKind::Item&&!item.label.is_empty()&&!item.owner_draw{
             groups.entry(item.label.to_lowercase()).or_default().push(index);
         }
     }

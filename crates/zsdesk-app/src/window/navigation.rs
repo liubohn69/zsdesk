@@ -20,6 +20,28 @@ impl NavigationRequest {
     }
 }
 
+/// Keep the parent and exact leaf together until the target view has settled.
+pub(super) fn reveal_result_request(path: &std::path::Path) -> Option<crate::instance::OpenRequest> {
+    if !path.is_absolute() { return None; }
+    Some(crate::instance::OpenRequest {
+        location: ShellLocation::Path(path.parent()?.to_path_buf()),
+        selection: Some(path.file_name()?.to_os_string()),
+        selections: Vec::new(),
+    })
+}
+
+#[test]
+fn search_reveal_keeps_the_precise_parent_for_files_directories_and_links() {
+    for text in [r"C:\甲\同名.txt", r"C:\乙\同名.txt", r"\\server\share\项目 1", r"C:\链接\文档.lnk"] {
+        let path = std::path::Path::new(text);
+        let request = reveal_result_request(path).unwrap();
+        assert_eq!(request.location.as_path().unwrap().join(request.selection.unwrap()), path);
+    }
+    for value in [r"C:\", r"\\server\share", "relative"] {
+        assert!(reveal_result_request(std::path::Path::new(value)).is_none());
+    }
+}
+
 const OPEN_LIMIT: usize = 32;
 
 pub(super) fn accept_open(hwnd: HWND, request: crate::instance::OpenRequest) -> LRESULT {
@@ -134,7 +156,7 @@ impl WindowState {
         if (global && self.browser_role==BrowserRole::Ordinary) || (self.browser_role==BrowserRole::RecycleBin && !recycle){
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法创建搜索结果视图：{error}", error=error));unsafe{self.navigation_failed();}return;}
         }
-        if let Some(browser) = &self.browser { browser.use_list_renderer(self.session.ui.interface_text_percent != 100); }
+        if let Some(browser) = &self.browser { browser.use_list_renderer(size_units::needs_list(&self.session.ui)); }
         self.browser_role=if global{BrowserRole::Results}else if recycle{BrowserRole::RecycleBin}else{BrowserRole::Ordinary};
         if global { if let Some(browser)=&self.browser {
             let saved=&self.session.ui.columns;
@@ -151,9 +173,16 @@ impl WindowState {
     pub(super) unsafe fn navigate_to(&mut self,location:ShellLocation) {
         unsafe {self.navigate_active(location,false);}
     }
-    /// Opens a folder clicked in the navigation tree in the active tab.
-    pub(super) unsafe fn navigate_from_tree(&mut self,location:ShellLocation) {
-        unsafe {self.navigate_active(location,true);}
+    /// Only an explicit folder invocation consults this preference. Up, history,
+    /// typed addresses, parent breadcrumbs and restoring a session are navigation.
+    pub(super) unsafe fn open_folder(&mut self, location: ShellLocation, from_tree: bool) {
+        if self.session.ui.open_folders_in_new_tab && self.picker.is_none()
+            && !shell_registration::same_location(self.current_location(), &location)
+        {
+            unsafe { self.new_tab(location); }
+        } else {
+            unsafe { self.navigate_active(location, from_tree); }
+        }
     }
     unsafe fn navigate_active(&mut self,location:ShellLocation,from_tree:bool) {
         unsafe {self.capture_active();}
@@ -420,7 +449,7 @@ impl WindowState {
             return;
         }
         let lower=text.trim().to_ascii_lowercase();
-        if !crate::edition::NETWORK && ["ftp://","sftp://","ssh://","smb://"].iter().any(|s|lower.starts_with(s)) {
+        if !crate::edition::network() && ["ftp://","sftp://","ssh://","smb://"].iter().any(|s|lower.starts_with(s)) {
             self.show_message(zsdesk_core::tr_format!("ZSDesk {} 不支持 FTP/SSH 地址，请使用网络版或全量版", crate::edition::name()));
             return;
         }

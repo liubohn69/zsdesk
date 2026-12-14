@@ -253,6 +253,9 @@ impl Panel {
         let target = &targets[0];
         match outcome {
             MenuOutcome::Open | MenuOutcome::Explore => self.open_selected(false),
+            MenuOutcome::RevealResult if targets.len() == 1 && self.selected_target(target) => {
+                self.open_selected(true);
+            }
             MenuOutcome::Copy | MenuOutcome::Cut => {
                 file_transfer::copy_paths(self.hwnd, &paths, outcome == MenuOutcome::Cut)?
             }
@@ -300,7 +303,7 @@ impl Panel {
                 self.rename_target = targets.pop();
                 let _ = unsafe { PostMessageW(Some(self.hwnd), RENAME, WPARAM(0), LPARAM(0)) };
             }
-            MenuOutcome::ShellInvoked | MenuOutcome::NativeHandled => self.search(),
+            MenuOutcome::ShellInvoked | MenuOutcome::NativeHandled | MenuOutcome::QuickAccessChanged => self.search(),
             MenuOutcome::Dismissed => {}
             _ => {}
         }

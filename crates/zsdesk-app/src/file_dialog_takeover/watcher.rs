@@ -183,6 +183,12 @@ impl Watcher{
             if let Some(picker)=entry.picker{
                 let window=HWND(picker as*mut _);
                 if unsafe{GetPropW(window,crate::window::picker::MARKER)}.0 as usize!=*token as usize{entry.finishing.get_or_insert(now());}
+                else if unsafe { IsHungAppWindow(window) }.as_bool() {
+                    // A Shell provider can stall the picker STA during navigation.
+                    // Restore the browser's own dialog from this independent process.
+                    expired.push(*token);
+                    continue;
+                }
             }
             // Validation can temporarily disable the caller. A live custom
             // picker remains the visible owner until acceptance or cancellation.

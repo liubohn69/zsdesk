@@ -119,7 +119,7 @@ impl WindowState {
             if cfg!(test) { ExplorerBrowserHost::create_transient_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
             else { ExplorerBrowserHost::create_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
         }?;
-        browser.use_list_renderer(self.session.ui.interface_text_percent != 100);
+        browser.use_list_renderer(size_units::needs_list(&self.session.ui));
         if !cfg!(test) { browser.set_view_state_name(&view_memory::property_bag_name(&self.config_path))?; }
         browser.set_context_menu_options(crate::context_preferences::native(&self.session.ui.context_menu));
         if let Some(picker)=&self.picker{browser.set_picker(picker.pattern(),picker.options.multiple,picker.options.kind.folders());}
@@ -228,7 +228,7 @@ impl WindowState {
         let other=source!=self.browser_source;
         if other && (source!=self.other_pane.browser_source || self.other_pane.browser.is_none()){return;}
         if other {self.background_pane=true;self.swap_pane_runtime();self.relayout();}
-        unsafe{self.navigate_to(location);}
+        unsafe{self.open_folder(location, false);}
         if other {self.swap_pane_runtime();self.background_pane=false;self.relayout();self.position_children();unsafe{self.update_address();}}
     }
 

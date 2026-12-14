@@ -5,8 +5,7 @@
 mod app;
 mod language;
 mod commands;
-// Compiled in every edition; unreachable without the `desktop` feature and dropped by the linker.
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+// Main packages use a shared payload with runtime component selection.
 mod desktop;
 mod edition;
 mod storage;

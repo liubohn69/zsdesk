@@ -137,7 +137,7 @@ impl WindowState {
                 let l=&self.layout;
                 let result=gfx.draw_band(surface,top,|cv|{
                     if touches(l.strip)||touches(l.tab_panel)||touches(l.tab_splitter){self.paint_strip(cv,&tab_icons);}
-                    paint_navigation_band(cv, l, top, top + band_height, c(self.palette.layer), crate::edition::THEMED && self.mica);
+                    paint_navigation_band(cv, l, top, top + band_height, c(self.palette.layer), crate::edition::themed() && self.mica);
                     if touches(l.nav_row){self.paint_nav(cv,address_icon.as_ref());}
                     if touches(l.command_row)||touches(l.command_toggle){self.paint_commands(cv);}
                     if touches(l.search_panel.card){self.paint_search_panel(cv);}
@@ -441,7 +441,7 @@ impl WindowState {
         let p = &self.palette;
         let l = &self.layout;
         if l.bookmarks_row.is_empty() { return; }
-        paint_chrome_layer(cv, l.bookmarks_row, c(self.palette.layer), crate::edition::THEMED && self.mica);
+        paint_chrome_layer(cv, l.bookmarks_row, c(self.palette.layer), crate::edition::themed() && self.mica);
         if l.bookmarks_vertical{
             let r=l.bookmarks_row;if self.session.ui.navigation_divider.visible(self.hover==Hit::BookmarkSplitter,self.bookmark_resize.is_some()){cv.line(r.x as f32,r.y as f32,r.x as f32,r.bottom()as f32,c(p.divider),1.0);}
             cv.text(zsdesk_core::i18n::text("收藏夹"),rf(l.bookmarks_title),&self.ui_style(),c(p.text_secondary));

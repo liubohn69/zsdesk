@@ -1,5 +1,5 @@
 //! Manage commands discovered from the actual Shell context, without editing
-//! machine-wide registrations or maintaining a vendor allow/deny list.
+//! machine-wide registrations. Settings always take priority over initial suggestions.
 use super::*;
 use zsdesk_windows::shell::menu::{self,MenuCatalogItem};
 use zsdesk_ui::menus::{self,MenuItemSpec,MenuSpec};
@@ -69,6 +69,37 @@ fn app_sections(choices:&[(String,Vec<String>)])->Vec<(String,Vec<usize>)>{
     }
     names.into_values().collect()
 }
+/// Seed only a brand-new profile. Prefer a packaged command when the same
+/// installed archiver also exposes its classic handler, never enable both.
+fn initial_archivers(apps: &[(String, String)]) -> Vec<String> {
+    let mut selected = std::collections::BTreeMap::new();
+    for (id, label) in apps {
+        let label = label.strip_suffix(" (Shell)").unwrap_or(label).trim().to_ascii_lowercase();
+        let app = match label.as_str() {
+            "7-zip" | "7zip" | "7-zip file manager" => "7zip",
+            "nanazip" | "nanazip preview" => "nanazip",
+            "winrar" | "winrar archiver" | "winrar 压缩文件管理器" => "winrar",
+            _ => continue,
+        };
+        let packaged = id.starts_with("pkg:");
+        if !packaged && !id.starts_with("legacy:") { continue; }
+        let entry = selected.entry(app).or_insert_with(|| (packaged, Vec::new()));
+        if packaged && !entry.0 { *entry = (true, Vec::new()); }
+        if entry.0 == packaged && !entry.1.contains(id) { entry.1.push(id.clone()); }
+    }
+    selected.into_values().flat_map(|(_, ids)| ids).collect()
+}
+
+#[cfg(not(test))]
+pub(super) fn initialize_extensions(profile: PathBuf) {
+    let _ = std::thread::Builder::new().name("zsdesk-initial-extensions".into()).spawn(move || {
+        let Ok(apps) = menu::native_app_registrations() else { return; };
+        let ids = initial_archivers(&apps);
+        if ids.is_empty() { return; }
+        let _ = storage::seed_initial_extensions(&profile, ids);
+    });
+}
+
 fn toggle_app(selected:&mut Vec<String>,ids:&[String],apps:&[(String,String)]){
     let was_enabled=ids.iter().all(|id|menu::native_app_selected(id,selected));
     let mut next=Vec::new();
@@ -174,6 +205,14 @@ impl WindowState{
 #[cfg(test)]mod tests{
     use super::*;
     use zsdesk_core::model::explorer::ContextMenuMode;
+    #[test]
+    fn initial_archivers_prefer_one_registration_family_and_ignore_lookalikes() {
+        let apps = [("legacy:a", "7-Zip (Shell)"), ("pkg:b:zip/app", "7-Zip"),
+            ("pkg:c:rar/app", "WinRAR"), ("legacy:d", "NanaZip (Shell)"),
+            ("legacy:e", "WinRAR Updater"), ("pkg:f:other/app", "Unrelated")]
+            .map(|(id, label)| (id.to_owned(), label.to_owned()));
+        assert_eq!(initial_archivers(&apps), ["pkg:b:zip/app", "legacy:d", "pkg:c:rar/app"]);
+    }
     #[test]fn app_rules_preserve_shared_class_and_distinct_packages(){
         let a="pkg:class-1:familyA/app".to_owned();let b="pkg:class-2:familyA/app".to_owned();
         let c="pkg:class-1:familyB/app".to_owned();

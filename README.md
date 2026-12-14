@@ -4,11 +4,19 @@ Windows 多标签文件管理器与桌面格子。可以在一个窗口里浏览
 
 [下载安装](https://github.com/qiu7824/zsdesk/releases/latest) · [使用说明](docs/user-guide.md) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/qiu7824/zsdesk/issues)
 
-适用于 Windows 10 1809（17763）及以上的 64 位 Windows。当前版本为 **0.4.7**，支持简体中文和英文界面。
+适用于 Windows 10 1809（17763）及以上的 64 位 Windows。当前版本为 **0.4.8**，支持简体中文和英文界面。
 
 English UI is available. Non-Chinese Windows systems use English by default. Choose **≡ → Language → English** to change the application language immediately. Each package includes `README.en.txt`.
 
-## 选哪个版本
+## 安装和升级
+
+新用户可下载[全量版安装包](https://github.com/qiu7824/zsdesk/releases/download/v0.4.8/ZSDesk-0.4.8-full-x64-setup.exe)，在首页勾选需要的组件。只使用文件管理、搜索和预览时，取消勾选网络和桌面即可。主题可以单独启用。桌面整理用户可以选择“仅使用桌面格子”。
+
+安装包共用程序文件，勾选项决定启用的功能，安装体积相同。升级请沿用原安装通道。便携版覆盖更新时保留 `data`、`portable.flag` 和 `zsdesk-modules.ini`。
+
+[GitHub 发布页](https://github.com/qiu7824/zsdesk/releases/latest) · [蓝奏云下载](https://www.ilanzou.com/s/KuVyHor8O)
+
+### 兼容原有版本的预设
 
 | 版本 | 适合谁 |
 |---|---|
@@ -19,7 +27,7 @@ English UI is available. Non-Chinese Windows systems use English by default. Cho
 | 主题版 | 全量功能，增加 Mica、亚克力和深浅色材质，配置独立 |
 | 桌面盒子独立版 | 只整理桌面，不包含文件管理窗口与搜索 |
 
-全量版提供小于 5 MB 的完整离线安装包（-full-x64-offline-setup.exe），可安装到空目录。每个版本提供安装程序和便携 ZIP。普通用户选择名称含 `setup.exe` 的安装程序；便携版解压后运行 `ZSDesk.exe`，保留整个程序目录和 `data` 配置目录。
+全量版另提供小于 5 MB 的完整离线安装包（`-full-x64-offline-setup.exe`）。已有 Inno 安装请继续使用原版型的 `-setup.exe`。便携版解压后运行 `ZSDesk.exe`。
 
 ## 开始使用
 
@@ -36,6 +44,11 @@ English UI is available. Non-Chinese Windows systems use English by default. Cho
 | 新建、关闭、恢复标签 | Ctrl+T / Ctrl+W / Ctrl+Shift+T |
 | 标签栏 | 默认右键标签打开菜单；可在“≡ → 标签页”开启右键直接关闭，Shift+右键仍可打开菜单 |
 | 在新标签打开文件夹 | 鼠标中键点击文件夹 |
+| 默认在新标签中打开文件夹 | ≡ → 标签页 → 默认在新标签页中打开（默认关闭） |
+| 定位搜索结果 | 右键单个结果 → 打开所在文件夹 |
+| 拖出路径 | 按住地址栏的目录名或文件夹图标拖动 |
+| 切换文件大小单位 | 查看 → 文件大小单位 → 自动、MB 或 GB |
+| 调整删除快捷键 | ≡ → 键盘快捷键 → 自定义文件窗口快捷键… |
 | 后退、前进、上一级 | Alt+← / Alt+→ / Alt+↑，支持鼠标侧键 |
 | 调整图标大小 | Ctrl+滚轮 |
 | 快速预览 | 空格；右侧预览窗格用 Alt+P |

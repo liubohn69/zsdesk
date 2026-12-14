@@ -136,6 +136,9 @@ pub fn more_menu(has_selection: bool, network: bool) -> MenuSpec {
 /// like their Windows 11 counterparts.
 pub fn command_glyph(id: &str) -> Option<(&'static str, bool)> {
     Some(match id {
+        "bookmark-category" | "new-folder" => (crate::theme::glyph::FOLDER, true),
+        "reveal-result" => (crate::theme::glyph::FOLDER, false),
+        key if key.starts_with("level-") => (crate::theme::glyph::FOLDER, true),
         "undo" => ("\u{E7A7}", true),
         "select-all" => ("\u{E8B3}", true),
         "select-none" => ("\u{E8E6}", true),
@@ -287,6 +290,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
         entry(zsdesk_core::i18n::text("右键直接关闭标签页"), "right-click-close-tab", true, ui.right_click_close_tab),
+        entry(zsdesk_core::i18n::text("默认在新标签页中打开"), "open-folders-new-tab", true, ui.open_folders_in_new_tab),
         entry(zsdesk_core::i18n::text("关闭标签页提示"), "confirm-close-tab", true, ui.confirm_close_tab),
         entry(zsdesk_core::i18n::text("关闭窗口提示"), "confirm-close-window", true, ui.confirm_close_window),
         submenu(zsdesk_core::i18n::text("新标签页打开位置"),vec![
@@ -403,6 +407,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "dual-pane" => ui.dual_pane = !ui.dual_pane,
         "double-click-close-tab" => ui.double_click_close_tab = !ui.double_click_close_tab,
         "right-click-close-tab" => ui.right_click_close_tab = !ui.right_click_close_tab,
+        "open-folders-new-tab" => ui.open_folders_in_new_tab = !ui.open_folders_in_new_tab,
         "confirm-close-tab" => ui.confirm_close_tab = !ui.confirm_close_tab,
         "confirm-close-window" => ui.confirm_close_window = !ui.confirm_close_window,
         "double-click-blank-up"=>{
@@ -825,6 +830,18 @@ mod tests {
             assert!(apply_interface_setting(&mut ui, id));
             assert_eq!((ui.confirm_close_tab, ui.confirm_close_window), (tab, window));
         }
+        assert_eq!(ui, original);
+    }
+
+    #[test]
+    fn opening_folders_in_a_new_tab_is_opt_in_and_reversible() {
+        let mut ui = ExplorerUi::default();
+        let original = ui.clone();
+        assert!(!ui.open_folders_in_new_tab);
+        assert!(nested_ids(&menu(vec![tab_settings(&ui)])).contains(&"open-folders-new-tab".to_owned()));
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert!(ui.open_folders_in_new_tab);
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
         assert_eq!(ui, original);
     }
 

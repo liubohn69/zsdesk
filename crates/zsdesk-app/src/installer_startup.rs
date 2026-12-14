@@ -20,15 +20,14 @@ fn status(directory: &Path) -> Result<i32> {
     ensure!(directory.is_absolute(), "Expected an absolute install directory");
     let executable = directory.join("ZSDesk.exe");
     let profile = storage::profile_for_install_dir(directory);
-    let main = !edition::DESKTOP_ONLY && main_window_startup::enabled_for(&profile, &executable)?;
-    let fences = edition::DESKTOP &&
-        desktop::startup_enabled_for(&profile.with_file_name("desktop-fences.json"), &executable)?;
+    let main = !edition::desktop_only() && main_window_startup::enabled_for(&profile, &executable)?;
+    let fences = desktop::startup_enabled_for(&profile.with_file_name("desktop-fences.json"), &executable)?;
     Ok(STATUS_OK + i32::from(main) + 2 * i32::from(fences))
 }
 
 fn apply(main: Option<bool>, fences: Option<bool>) -> Result<i32> {
-    ensure!(main.is_none() || !edition::DESKTOP_ONLY, "This edition has no main window");
-    ensure!(fences.is_none() || edition::DESKTOP, "This edition has no desktop fences");
+    ensure!(main != Some(true) || !edition::desktop_only(), "This edition has no main window");
+    ensure!(fences != Some(true) || edition::desktop(), "This edition has no desktop fences");
     let profile = storage::config_path();
     let fence_profile = profile.with_file_name("desktop-fences.json");
     let mut previous_main = None;
@@ -55,6 +54,21 @@ pub(crate) fn run() -> Option<Result<i32>> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next()?;
     match command.to_str()? {
+        "--installer-modules-status" => Some((|| {
+            let dir = args.next().context("Missing install directory")?;
+            let dir = Path::new(&dir);
+            ensure!(dir.is_absolute() && args.next().is_none(), "Expected one absolute install directory");
+            let selected = edition::installed(dir)?;
+            Ok(32 + selected.map_or(0, |m| i32::from(m.bits())))
+        })()),
+        "--installer-stage-modules" => Some((|| {
+            let dir = args.next().context("Missing staging directory")?;
+            let dir = Path::new(&dir);
+            let value = args.next().context("Missing components")?;
+            ensure!(dir.is_absolute() && args.next().is_none(), "Invalid component arguments");
+            edition::stage(dir, value.to_str().context("Invalid module selection")?.parse()?)?;
+            Ok(0)
+        })()),
         "--installer-startup-status" => Some((|| {
             let dir = args.next().context("Missing install directory")?;
             ensure!(args.next().is_none(), "Unexpected sign-in arguments");
@@ -108,8 +122,8 @@ mod tests {
         let _fixture = RegistryFixture(key, key_name);
         unsafe { RegOverridePredefKey(HKEY_CURRENT_USER, Some(key)).ok()?; }
         assert_eq!(status(dir)?, STATUS_OK);
-        let main = !edition::DESKTOP_ONLY;
-        let fences = edition::DESKTOP;
+        let main = !edition::desktop_only();
+        let fences = edition::desktop();
         apply(main.then_some(true), fences.then_some(true))?;
         let both = STATUS_OK + i32::from(main) + 2 * i32::from(fences);
         assert_eq!(status(dir)?, both);

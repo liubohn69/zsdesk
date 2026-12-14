@@ -85,7 +85,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
         if message==WM_QUERYENDSESSION{return LRESULT(1);}
         let recreated=message==unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
         if message==REFRESH_TRAY||recreated{
-            let enabled=!state.quit.get()&&crate::storage::load(&state.profile).is_ok_and(|session|session.ui.explorer_tray);
+            let enabled=!crate::edition::desktop_only()&&!state.quit.get()&&crate::storage::load(&state.profile).is_ok_and(|session|session.ui.explorer_tray);
             let mut tray=state.tray.borrow_mut();if recreated{tray.recreated();}tray.update(hwnd,enabled);return LRESULT(0);
         }
         if message==crate::explorer_tray::MESSAGE{
@@ -220,7 +220,7 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
         Ok(server)=>server,
         Err(error)=>{crate::window::diagnostics::record("folder-dde","startup-failed",None);trace(&format!("folder DDE startup: {error:#}"));None},
     };
-    ingress.tray.borrow_mut().update(hwnd,crate::storage::load(&profile).is_ok_and(|session|session.ui.explorer_tray));
+    ingress.tray.borrow_mut().update(hwnd,!crate::edition::desktop_only()&&crate::storage::load(&profile).is_ok_and(|session|session.ui.explorer_tray));
     ingress.tx.try_send(Request{args}).context("初始启动请求失败")?;
     let (finished_tx,finished_rx)=mpsc::channel::<Notice>();let mut workers:Vec<Worker>=Vec::new();let mut pool:Vec<WindowWorker>=Vec::new();
     let mut queued:VecDeque<WindowJob>=VecDeque::new();let mut last_error=None;let mut serial=0u64;let mut shutting_down=false;let mut previous_status=None;let mut accepted_request=None;let mut quit_started=false;

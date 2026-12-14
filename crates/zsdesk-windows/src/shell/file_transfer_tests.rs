@@ -12,6 +12,19 @@ use super::*;
     let drag=file_data_object(HWND::default(),&paths,None).unwrap();
     let files=FORMATETC{cfFormat:15,dwAspect:DVASPECT_CONTENT.0, lindex:-1,tymed:TYMED_HGLOBAL.0 as u32,..Default::default()};
     assert!(unsafe{drag.QueryGetData(&files)}.is_ok());
+    let folder = root.join("另一目录");
+    let address = address_data_object(HWND::default(), &zsdesk_core::model::explorer::ShellLocation::Path(folder.clone())).unwrap();
+    let dropped = crate::ole::hdrop_paths(&address);
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].canonicalize().unwrap(), folder.canonicalize().unwrap());
+    let text = FORMATETC { cfFormat: 13, ..files };
+    let mut medium = unsafe { address.GetData(&text) }.unwrap();
+    let memory = unsafe { medium.u.hGlobal };
+    let data = unsafe { GlobalLock(memory) };
+    assert!(!data.is_null());
+    assert_eq!(unsafe { PCWSTR(data.cast()).to_string() }.unwrap(), folder.to_string_lossy());
+    let _ = unsafe { GlobalUnlock(memory) };
+    unsafe { ReleaseStgMedium(&mut medium); }
     for cut in [false,true]{
         let data=file_data_object(HWND::default(),&paths,Some(cut)).unwrap();
         for name in [CFSTR_SHELLIDLIST,CFSTR_PREFERREDDROPEFFECT]{

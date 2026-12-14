@@ -13,6 +13,352 @@ struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitiali
 struct Runner{hwnd:HWND,slot:Box<Slot>}
 
 #[test]
+#[ignore="Exercises a real ResultsFolder and the isolated RevealResult command on a private desktop"]
+fn native_search_menu_opens_exact_parent_and_selects_only_the_result() -> Result<()> {
+    use crate::context_menu_process as worker;
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("search-location-{}", std::process::id()));
+    let desktop_name = format!("ZSDesk.SearchLocation.{}", std::process::id());
+    let name = wide(&desktop_name);
+    let desktop = unsafe { CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "attach desktop");
+        let _desktop = Environment::set("ZSDESK_MENU_TEST_DESKTOP", &desktop_name);
+        let _root = Environment::set("ZSDESK_MENU_ROOT", output.join("workers"));
+        let _probe = Environment::set("ZSDESK_MENU_TEST_PROBE", "visual-reveal");
+        unsafe { OleInitialize(None) }?;
+        let _com = Apartment;
+        let folder = output.join("results");
+        let target = folder.join("乙 目录").join("同名.txt");
+        let other = folder.join("甲 目录").join("同名.txt");
+        for item in [&target, &other] {
+            fs::create_dir_all(item.parent().unwrap())?;
+            fs::write(item, b"search target")?;
+        }
+        fs::write(folder.join("three.txt"), b"fixture")?;
+        let runner = create(&output, &folder, true)?;
+        // Populate a genuine Shell search view with only our fixture. Avoid
+        // touching the machine-wide index or starting a search outside it.
+        {
+            let mut slot = runner.slot.borrow_mut();
+            let state = slot.as_mut().unwrap();
+            state.reset_browser_host()?;
+            state.browser_role = BrowserRole::Results;
+            let results = ShellLocation::Search { query: "同名".into(), scope: Some(folder.clone()) };
+            state.session.active_tab_mut().replace_current(results.clone());
+            unsafe { state.browser.as_ref().unwrap().navigate(&results)?; }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            pump(20);
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            if state.search_result.is_some() && !state.view_hwnd.is_invalid() {
+                let browser = state.browser.as_ref().unwrap();
+                ensure!(browser.append_search_paths(&[other.clone(), target.clone()])? == 2, "could not fill the results view");
+                break;
+            }
+            ensure!(Instant::now() < deadline, "search view did not settle");
+        }
+        pump(240);
+        let window = {
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            let browser = state.browser.as_ref().unwrap();
+            browser.select_all(false);
+            let (selected, _) = browser.restore_search_paths(std::slice::from_ref(&target), browser.search_selection_revision(), || true)?;
+            ensure!(selected == [target.clone()], "wrong result selected before opening the menu: {selected:?}");
+            state.view_hwnd
+        };
+        pump(50);
+        unsafe { SendMessageW(window, WM_CONTEXTMENU, Some(WPARAM(window.0 as usize)), Some(LPARAM(-1))); }
+        ensure!(super::context_menu::request_active(runner.hwnd), "result menu did not start");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            pump(35);
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            let selected = state.browser.as_ref().unwrap().selection_paths_limit(2);
+            if state.pending.is_none() && state.current_location().as_path() == target.parent()
+                && selected == [target.to_string_lossy().to_string()] {
+                ensure!(state.session.tabs.len() == 2 && matches!(state.session.tabs[0].current(), ShellLocation::Search { .. }),
+                    "the search tab was lost");
+                break;
+            }
+            ensure!(Instant::now() < deadline, "result was not revealed: location={:?}, selection={selected:?}, status={}, menu={:?}",
+                state.current_location(), state.status, worker::read_recent_diagnostics()["current"]);
+        }
+        drop(runner);
+        worker::shutdown_idle_worker();
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("search location test panicked"))?;
+    ensure!(unsafe { CloseDesktop(desktop) } != 0, "close private desktop");
+    result
+}
+
+#[test]
+#[ignore="First right-click without a synthetic WM_CONTEXTMENU on an unswitched desktop"]
+fn native_first_right_click_selects_row_and_opens_one_menu() -> Result<()> {
+    use crate::context_menu_process as worker;
+    use super::context_menu::{self, click};
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("first-click-{}", std::process::id()));
+    let desktop_name = format!("ZSDesk.FirstClick.{}", std::process::id());
+    let desktop = unsafe { CreateDesktopW(wide(&desktop_name).as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "attach desktop");
+        let _desktop = Environment::set("ZSDESK_MENU_TEST_DESKTOP", &desktop_name);
+        let _root = Environment::set("ZSDESK_MENU_ROOT", output.join("workers"));
+        let _probe = Environment::set("ZSDESK_MENU_TEST_PROBE", "menu-dismiss");
+        unsafe { OleInitialize(None) }?;
+        let _com = Apartment;
+        let folder = output.join("files");
+        fs::create_dir_all(&folder)?;
+        for name in ["one.txt", "two.txt", "three.txt"] { fs::write(folder.join(name), b"only a test")?; }
+        let runner = create(&output, &folder, false)?;
+        runner.slot.borrow_mut().as_mut().unwrap().sync_size_unit(zsdesk_core::model::explorer::FileSizeUnit::Automatic);
+        for modern in [false, true] {
+            {
+                use zsdesk_core::model::explorer::ContextMenuMode;
+                let mut slot = runner.slot.borrow_mut();
+                let state = slot.as_mut().unwrap();
+                state.session.ui.context_menu.mode = if modern { ContextMenuMode::Windows11 } else { ContextMenuMode::Original };
+                crate::context_preferences::publish(&state.config_path, &state.session.ui.context_menu);
+                state.browser.as_ref().unwrap().set_context_menu_options(crate::context_preferences::native(&state.session.ui.context_menu));
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let list = loop {
+                pump(30);
+                let slot = runner.slot.borrow();
+                let state = slot.as_ref().unwrap();
+                if state.pending.is_none() && state.browser.as_ref().is_some_and(|b| b.status().items == 3) {
+                    let browser = state.browser.as_ref().unwrap();
+                    browser.set_view_mode(4, 16)?;
+                    browser.select_all(false);
+                    break super::size_units::find_list(state.view_hwnd).context("native list")?;
+                }
+                ensure!(Instant::now() < deadline, "view did not settle");
+            };
+            pump(120);
+            let mut row = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+            ensure!(unsafe { SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(1)), Some(LPARAM(&mut row as *mut _ as isize))) }.0 != 0, "row bounds");
+            let mut pt = POINT { x: row.left + 36, y: (row.top + row.bottom) / 2 };
+            unsafe { ClientToScreen(list, &mut pt) }.ok()?;
+            let mut click = click::RowClick::default();
+            let mut event = MSG { hwnd: list, message: WM_RBUTTONDOWN, wParam: WPARAM(2), pt, ..Default::default() };
+            ensure!(click.observe_legacy(runner.hwnd, &event, &runner.slot, true), "unselected row was missed");
+            event.message = WM_RBUTTONUP;
+            event.wParam = WPARAM(0);
+            click.observe_legacy(runner.hwnd, &event, &runner.slot, true);
+            click::poll_for(runner.hwnd, runner.hwnd);
+            ensure!(context_menu::request_active(runner.hwnd), "first click did not open the menu");
+            let until = Instant::now() + Duration::from_secs(12);
+            while context_menu::request_active(runner.hwnd) {
+                pump(10);
+                ensure!(Instant::now() < until, "popup did not dismiss");
+            }
+            let current = worker::read_recent_diagnostics()["current"].clone();
+            ensure!(current["error"].is_null() && current["timing"]["menu_open_observation"].is_string(),
+                "the first menu was not presented: {current}");
+            ensure!(runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().status().selected == 1, "wrong row count");
+            click::poll_for(runner.hwnd, runner.hwnd);
+            ensure!(!context_menu::request_active(runner.hwnd), "duplicate fallback");
+            let expected = if modern { "drawn-win11-menu" } else { "visible-classic-menu" };
+            ensure!(current["timing"]["menu_open_observation"] == expected, "wrong menu presentation: {current}");
+            worker::shutdown_idle_worker();
+        }
+        drop(runner);
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("first-click test panicked"))?;
+    ensure!(unsafe { CloseDesktop(desktop) } != 0, "close private desktop");
+    result
+}
+
+#[test]
+#[ignore="Dual-pane creation, transfer and selection on an unswitched private desktop"]
+fn native_dual_pane_selection_and_creation_without_caption_input() -> Result<()> {
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("two-panes-{}", std::process::id()));
+    let name = wide(&format!("ZSDesk.TwoPanes.{}", std::process::id()));
+    let desktop = unsafe { CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "attach desktop");
+        unsafe { OleInitialize(None) }?;
+        let _com = Apartment;
+        let folder = output.join("files");
+        fs::create_dir_all(&folder)?;
+        for name in ["one.txt", "two.txt", "three.txt"] { fs::write(folder.join(name), b"fixture")?; }
+        let runner = create(&output, &folder, true)?;
+        let checks = super::dual_pane::native_exercise(&runner.slot, &output, pump)?;
+        fs::write(output.join("dual-pane.json"), serde_json::to_vec_pretty(&checks)?)?;
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("two-pane test panicked"))?;
+    ensure!(unsafe { CloseDesktop(desktop) } != 0, "close private desktop");
+    result
+}
+
+#[test]
+#[ignore="Real Windows Shell size column in a private desktop"]
+fn native_size_unit_reformats_details_and_keeps_numeric_sort() -> Result<()> {
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("native-size-{}", std::process::id()));
+    let name = wide(&format!("ZSDesk.FileSizeUnits.{}", std::process::id()));
+    let desktop = unsafe { CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "attach desktop");
+        unsafe { OleInitialize(None) }?;
+        let _com = Apartment;
+        let folder = output.join("sizes");
+        fs::create_dir_all(&folder)?;
+        for (name, length) in [("tiny.txt", 2), ("2,048 KB", 12), ("middle.bin", 2 * 1024 * 1024)] {
+            fs::File::create(folder.join(name))?.set_len(length)?;
+        }
+        let runner = create(&output, &folder, true)?;
+        runner.slot.borrow_mut().as_mut().unwrap().sync_size_unit(zsdesk_core::model::explorer::FileSizeUnit::Automatic);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            pump(25);
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            if state.pending.is_none() && state.browser.as_ref().is_some_and(|b| b.status().items == 3) {
+                let browser = state.browser.as_ref().unwrap();
+                browser.set_view_mode(4, 16)?;
+                browser.set_sort(zsdesk_windows::shell::commands::Column::Size, false)?;
+                break;
+            }
+            ensure!(Instant::now() < deadline, "size view did not settle");
+        }
+        pump(400);
+        let slot = runner.slot.borrow();
+        let browser = slot.as_ref().unwrap().browser.as_ref().unwrap();
+        super::size_units::verify_native(browser)?;
+        ensure!(browser.sort() == Some((zsdesk_windows::shell::commands::Column::Size, false)), "lost numeric size sort");
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("size column test panicked"))?;
+    ensure!(unsafe { CloseDesktop(desktop) } != 0, "close private desktop");
+    result
+}
+
+#[test]
+#[ignore="Click the top-level New Folder action in the actual background menu on a private desktop"]
+fn native_background_menu_selects_the_folder_it_created() -> Result<()> {
+    use crate::context_menu_process as worker;
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("menu-create-{}", std::process::id()));
+    let desktop_name = format!("ZSDesk.MenuCreate.{}", std::process::id());
+    let desktop = unsafe { CreateDesktopW(wide(&desktop_name).as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "attach desktop");
+        let _desktop = Environment::set("ZSDESK_MENU_TEST_DESKTOP", &desktop_name);
+        let _root = Environment::set("ZSDESK_MENU_ROOT", output.join("workers"));
+        let _probe = Environment::set("ZSDESK_MENU_TEST_PROBE", "visual-create-folder");
+        unsafe { OleInitialize(None) }?;
+        let _com = Apartment;
+        let folder = output.join("files");
+        fs::create_dir_all(folder.join("新建文件夹"))?;
+        for name in ["first.txt", "last.txt"] { fs::write(folder.join(name), b"fixture")?; }
+        let runner = create(&output, &folder, true)?;
+        let expected = folder.join("新建文件夹 (2)");
+        let (window, view) = {
+            let slot = runner.slot.borrow();
+            let browser = slot.as_ref().unwrap().browser.as_ref().unwrap();
+            browser.select_all(false);
+            (browser.view_window().context("native view")?, unsafe { browser.current_view()? })
+        };
+        super::context_menu::show(window, &view, window, LPARAM(-1), zsdesk_windows::shell::menu::ViewMenuTarget::Background)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            pump(35);
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            let selected = state.browser.as_ref().unwrap().selection_paths_limit(2);
+            let focus = unsafe { GetFocus() };
+            if selected == [expected.to_string_lossy().to_string()] && text_input_window(focus)
+                && unsafe { IsChild(state.view_hwnd, focus) }.as_bool() {
+                unsafe { SendMessageW(focus, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), None); }
+                break;
+            }
+            ensure!(Instant::now() < deadline, "new folder was not selected after the menu closed: {selected:?}, {}, {:?}",
+                state.status, worker::read_recent_diagnostics()["current"]);
+        }
+        ensure!(expected.is_dir() && fs::read_dir(&folder)?.count() == 4, "unexpected number of new folders");
+        drop(runner);
+        worker::shutdown_idle_worker();
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("background creation test panicked"))?;
+    ensure!(unsafe { CloseDesktop(desktop) } != 0, "close private desktop");
+    result
+}
+
+#[test]
+#[ignore="Real IFileOperation completion during nested Shell dispatch on an unswitched desktop"]
+fn native_new_folder_survives_nested_dispatch_and_name_collision() -> Result<()> {
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("test output")?)
+        .join(format!("create-and-reveal-{}", std::process::id()));
+    let name = wide(&format!("ZSDesk.CreateAndReveal.{}", std::process::id()));
+    let desktop = unsafe { CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut c_void) } != 0, "attach desktop");
+        unsafe { OleInitialize(None) }?;
+        let _com = Apartment;
+        let folder = output.join("listing");
+        fs::create_dir_all(folder.join("新建文件夹"))?;
+        for file in ["a.txt", "z.txt"] { fs::write(folder.join(file), b"fixture")?; }
+        let runner = create(&output, &folder, true)?;
+        let expected = folder.join("新建文件夹 (2)");
+        let message = zsdesk_windows::shell::file_transfer::result_message();
+        {
+            let mut slot = runner.slot.borrow_mut();
+            let state = slot.as_mut().unwrap();
+            unsafe { state.action(Command::NewFolder.id() as usize, 0); }
+            // Deliberately drain the completion from inside a live model borrow.
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                let mut msg = MSG::default();
+                if unsafe { PeekMessageW(&mut msg, Some(runner.hwnd), message, message, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg); }
+                    break;
+                }
+                ensure!(Instant::now() < deadline, "folder worker did not complete");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        flush_deferred(runner.hwnd, true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            pump(35);
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            let selected = state.browser.as_ref().unwrap().selection_paths_limit(2);
+            let focus = unsafe { GetFocus() };
+            if selected == [expected.to_string_lossy().to_string()] && text_input_window(focus)
+                && unsafe { IsChild(state.view_hwnd, focus) }.as_bool()
+            {
+                unsafe { SendMessageW(focus, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), None); }
+                break;
+            }
+            ensure!(Instant::now() < deadline, "expected the new directory editor, selected={selected:?}, status={}", state.status);
+        }
+        ensure!(expected.is_dir() && folder.join("新建文件夹").is_dir(), "wrong folder after creation");
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("create and reveal test panicked"))?;
+    ensure!(unsafe { CloseDesktop(desktop) } != 0, "close private desktop");
+    result
+}
+
+#[test]
 #[ignore="Exercises a real Shell listing and inline editor on an unswitched private desktop"]
 fn large_folder_rename_reveals_sorted_file_and_directory() -> Result<()> {
     use windows::{core::Interface, Win32::UI::Shell::{IFolderView2, IShellItem, SIGDN_FILESYSPATH}};
@@ -271,7 +617,13 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
         let(profile,mut prefs,view,window)={let state=runner.slot.borrow();let state=state.as_ref().unwrap();let b=state.browser.as_ref().unwrap();
             (state.config_path.clone(),state.session.ui.context_menu.clone(),unsafe{b.current_view()?},b.view_window().context("view")?)};
         let registrations=zsdesk_windows::shell::menu::native_app_registrations()?;
-        let extension=registrations.iter().find(|(id,_)|id.starts_with("pkg:")&&id.to_lowercase().contains("local.archivemenu.sevenzip")).context("registered 7-Zip modern provider required")?.0.clone();
+        let extension=registrations.iter().find(|(id,_)|id.starts_with("pkg:")&&id.to_lowercase().contains("local.archivemenu.sevenzip")).map(|row| row.0.clone());
+        let scheme = if std::env::var_os("ZSDESK_TEST_DARK_MENUS").is_some() {
+            zsdesk_core::model::explorer::ColorScheme::Dark
+        } else {
+            zsdesk_core::model::explorer::ColorScheme::Light
+        };
+        let expected_dark = theme::configure_color_scheme(scheme);
         for (case,selection,depth,enabled) in [
             ("visual-file",vec!["one.txt"],1,false),("visual-folder",vec!["folder"],1,false),("visual-multi",vec!["one.txt","two.txt"],1,false),
             ("visual-background",vec![],1,false),("visual-mixed",vec!["one.txt","folder"],1,false),("visual-seven",vec!["one.txt"],2,true),
@@ -279,7 +631,7 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
             ("visual-more-archive",vec!["two.txt"],4,false),("visual-openwith",vec!["one.txt"],2,false),
             ("visual-deep",vec!["one.txt"],3,true),("visual-legacy",vec!["one.txt"],2,true),("visual-archive",vec!["one.txt"],2,true),("visual-new",vec![],2,false)]{
             if let Ok(scenes)=std::env::var("ZSDESK_VISUAL_SCENES"){if !scenes.split(',').any(|s|s==case){continue;}}
-            prefs.native_first_page_apps=if case=="visual-legacy"{vec![registrations.iter().find(|(id,_)|id.eq_ignore_ascii_case("legacy:23170F69-40C1-278A-1000-000100020000")).context("registered 7-Zip Shell handler required")?.0.clone()]}else if enabled{vec![extension.clone()]}else{Vec::new()};crate::context_preferences::publish(&profile,&prefs);
+            prefs.native_first_page_apps=if case=="visual-legacy"{vec![registrations.iter().find(|(id,_)|id.eq_ignore_ascii_case("legacy:23170F69-40C1-278A-1000-000100020000")).context("registered 7-Zip Shell handler required")?.0.clone()]}else if enabled{vec![extension.clone().context("registered 7-Zip modern provider required")?]}else{Vec::new()};crate::context_preferences::publish(&profile,&prefs);
             {let state=runner.slot.borrow();let b=state.as_ref().unwrap().browser.as_ref().unwrap();b.select_all(false);
                 if !selection.is_empty(){b.select_children(&selection.iter().map(|s|std::ffi::OsString::from(s)).collect::<Vec<_>>())?;}}
             pump(30);let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE",case);
@@ -289,6 +641,7 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
             while super::context_menu::request_active(runner.hwnd){if Instant::now()>=deadline{super::context_menu::close(runner.hwnd);anyhow::bail!("timed out: {case}");}pump(5);}
             let snap:serde_json::Value=serde_json::from_slice(&fs::read(out.join(format!("{case}.json")))?)?;
             let levels=snap["levels"].as_array().context("painted levels")?;
+            ensure!(snap["dark"] == expected_dark, "{case}: menu worker lost the owner's color scheme");
             ensure!(snap["renderer"]=="drawn-shell-hmenu"&&levels.len()>=depth&&levels.iter().all(|l|l["native_fallback"]==false),"{case} missing a drawn level");
             let labels=levels[0]["rows"].as_array().context("rows")?;
             if case.starts_with("visual-more"){
@@ -333,6 +686,28 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
             if case=="visual-more-archive"{let until=Instant::now()+Duration::from_secs(8);while !files.join("two.7z").is_file(){ensure!(Instant::now()<until,"grouped archive command had no effect");pump(20);}}
         }
         use zsdesk_windows::shell::{menu::MenuInterceptions,pidl::location_pidl};
+        if std::env::var("ZSDESK_VISUAL_SCENES").map_or(true, |s| s.split(',').any(|v| v == "visual-reveal")) {
+            use zsdesk_windows::shell::menu::MenuOutcome;
+            let _probe = Environment::set("ZSDESK_MENU_TEST_PROBE", "visual-reveal");
+            prefs.native_first_page_apps.clear();
+            for path in [files.join("one.txt"), files.join("folder")] {
+                let id = location_pidl(&ShellLocation::Path(path)).context("result identity")?;
+                let mut client = worker::Client::spawn_with_context(window, POINT { x: 180, y: 160 }, vec![id],
+                    None, crate::context_preferences::native(&prefs), MenuInterceptions::default(),
+                    worker::Mode::More, false, None, worker::MenuViewContext {
+                        folder: None, results: true, keyboard: false, f10: false,
+                    })?;
+                let until = Instant::now() + Duration::from_secs(12);
+                loop {
+                    if let Some(result) = client.poll(&mut |_| true) {
+                        ensure!(result? == MenuOutcome::RevealResult, "location command dispatched the wrong action");
+                        break;
+                    }
+                    ensure!(Instant::now() < until, "result location command timed out");
+                    pump(5);
+                }
+            }
+        }
         let bin=ShellLocation::Shell{parsing_name:"::{645FF040-5081-101B-9F08-00AA002F954E}".into(),title:"回收站".into(),pidl:None};
         let bin=location_pidl(&bin).context("Recycle Bin PIDL")?;
         let root=files.ancestors().last().context("drive")?.to_path_buf();
@@ -356,6 +731,7 @@ fn drawn_pages_and_registered_submenus()->Result<()>{
             loop{if let Some(result)=client.poll(&mut |commit|!commit){result?;break;}ensure!(Instant::now()<until,"timed out: {case}");pump(5);}
             let snapshot:serde_json::Value=serde_json::from_slice(&fs::read(out.join(format!("{case}.json"))).with_context(||case.to_string())?)?;
             let rows=snapshot["levels"][0]["rows"].as_array().context("rows")?;
+            ensure!(snapshot["dark"] == expected_dark, "{case}: incorrect menu palette");
             let has=|fragment:&str|rows.iter().any(|r|r["label"].as_str().is_some_and(|s|s.contains(fragment)));
             match case{
                 "visual-desktop"=>ensure!(has("显示设置")&&has("个性化")&&has("新建"),"desktop namespace was lost"),

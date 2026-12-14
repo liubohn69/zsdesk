@@ -118,12 +118,12 @@ fn palette(dark: bool) -> Palette {
         Palette { background: Color::rgba8(0x2C, 0x2C, 0x2C, 0xFF), border: Color::rgba8(0xFF, 0xFF, 0xFF, 0x17),
             text: Color::rgba8(0xFF, 0xFF, 0xFF, 0xFF), secondary: Color::rgba8(0xFF, 0xFF, 0xFF, 0xC5), disabled: Color::rgba8(0xFF, 0xFF, 0xFF, 0x5D),
             hover: Color::rgba8(0xFF, 0xFF, 0xFF, 0x0F), pressed: Color::rgba8(0xFF, 0xFF, 0xFF, 0x0A), divider: Color::rgba8(0xFF, 0xFF, 0xFF, 0x15),
-            accent, shadow: 0.34 }
+            accent, shadow: geometry::SHADOW_DARK }
     } else {
         Palette { background: Color::rgba8(0xF9, 0xF9, 0xF9, 0xFF), border: Color::rgba8(0, 0, 0, 0x14),
             text: Color::rgba8(0, 0, 0, 0xE4), secondary: Color::rgba8(0, 0, 0, 0x9E), disabled: Color::rgba8(0, 0, 0, 0x5C),
             hover: Color::rgba8(0, 0, 0, 0x0A), pressed: Color::rgba8(0, 0, 0, 0x06), divider: Color::rgba8(0, 0, 0, 0x14),
-            accent, shadow: 0.16 }
+            accent, shadow: geometry::SHADOW_LIGHT }
     }
 }
 

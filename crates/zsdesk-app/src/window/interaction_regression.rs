@@ -331,7 +331,7 @@ fn run(output:&std::path::Path)->Result<serde_json::Value>{
     key(hwnd,acc.0,VK_W,true,false)?;pump(200);ensure!(slot.borrow().as_ref().unwrap().session.tabs.len()==1,"Ctrl+W tab");
     key(hwnd,acc.0,VK_T,true,true)?;pump(200);ensure!(slot.borrow().as_ref().unwrap().session.tabs.len()==2,"Ctrl+Shift+T reopen");
     let mut materials=Vec::new();
-    if crate::edition::THEMED{
+    if crate::edition::themed(){
         println!("interaction stage: materials");
         use zsdesk_core::model::explorer::{BackdropStyle,ColorScheme};
         for (backdrop,scheme) in [(BackdropStyle::Solid,ColorScheme::Light),(BackdropStyle::Solid,ColorScheme::Dark),(BackdropStyle::Mica,ColorScheme::System),(BackdropStyle::Acrylic,ColorScheme::System)]{
@@ -347,7 +347,7 @@ fn run(output:&std::path::Path)->Result<serde_json::Value>{
     }
     println!("interaction stage: dual pane");
     let dual=dual_pane::native_exercise(&slot,output,pump)?;
-    if crate::edition::THEMED{
+    if crate::edition::themed(){
         for (choice,dark) in [("appearance-dark",true),("appearance-light",false)]{
             println!("interaction stage: explicit {choice}");
             {let mut guard=slot.borrow_mut();guard.as_mut().unwrap().apply_appearance_choice(choice);}

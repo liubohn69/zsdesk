@@ -214,6 +214,22 @@ impl StableContract{
 }
 struct Session{source:guard::Identity,name:HWND,types:HWND,kind:SelectionKind,multiple:bool,accept:String,token:u64,picker:Option<isize>,guard:Option<guard::Guard>,early:Option<watcher::Claim>,worker:Option<JoinHandle<()>>,fallback:bool}
 struct PendingReturn{outcome:Outcome,started:Instant,reported_wait:bool,folder_navigation:Option<PathBuf>}
+// A browser can leave its native dialog open while it validates a directory,
+// or show its own modal prompt. Never keep that UI masked indefinitely and
+// never retry an upload just because the caller has not closed yet.
+const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
+const RETURN_NOTICE: Duration = Duration::from_millis(1500);
+fn return_to_native(elapsed: Duration, caller_prompt: bool) -> bool {
+    elapsed >= RETURN_TIMEOUT || (caller_prompt && elapsed >= Duration::from_millis(200))
+}
+
+fn visible_caller_prompt(dialog: HWND) -> Option<HWND> {
+    if unsafe { IsWindowEnabled(dialog) }.as_bool() { return None; }
+    let popup = unsafe { GetLastActivePopup(dialog) };
+    (!popup.is_invalid() && popup != dialog && unsafe { IsWindowVisible(popup) }.as_bool()
+        && unsafe { GetWindow(popup, GW_OWNER) }.ok() == Some(dialog)).then_some(popup)
+}
+
 fn same_folder(location:Option<zsdesk_core::model::explorer::ShellLocation>,path:&Path)->bool{
     location.and_then(|location|location.as_path().map(Path::to_path_buf)).is_some_and(|folder|crate::explorer_forwarder::same_path(&folder,path))
 }
@@ -236,7 +252,17 @@ impl Session{
     fn restore(&mut self){self.guard.take();self.early.take();}
     fn picker_alive(&self)->bool{self.picker.is_some_and(|window|unsafe{GetPropW(HWND(window as*mut _),crate::window::picker::MARKER)}.0 as usize==self.token as usize)}
     fn close_picker(&mut self){self.restore();self.fallback=true;if let Some(window)=self.picker{let _=crate::window::picker::native_reply(window,self.token,NativeReply::Fallback);}}
+    fn return_to_caller(&mut self) {
+        let was_active = self.picker == Some(unsafe { GetForegroundWindow() }.0 as isize);
+        self.close_picker();
+        if was_active && self.source.matches() {
+            let dialog = self.source.hwnd();
+            let target = visible_caller_prompt(dialog).unwrap_or(dialog);
+            let _ = unsafe { SetForegroundWindow(target) };
+        }
+    }
     fn poll(&mut self,enabled:bool){
+        if self.fallback { return; }
         if !enabled||!self.source.matches(){self.close_picker();return;}
         if self.early.as_ref().is_some_and(|claim|!claim.active()){self.close_picker();return;}
         if self.guard.as_mut().is_some_and(guard::Guard::exited){
@@ -255,7 +281,8 @@ impl Session{
                 ensure!(actual.name==self.name&&accept.as_deref()==Some(self.accept.as_str()),"文件选择窗口已改变");
                 let automation=dialog_automation().context("无法确认原窗口的选择模式")?;
                 ensure!(dialog_kind(self.source.hwnd(),&actual,Some(&automation))==Some(self.kind),"原窗口的文件或文件夹选择模式已改变");
-                if !self.types.0.is_null()&&self.types==actual.types{
+                if !self.types.0.is_null() && self.types == actual.types
+                    && send(self.types, CB_GETCURSEL, 0, 0) != Some(filter) {
                     send(self.types,CB_SETCURSEL,filter,0).context("文件类型切换失败")?;
                     let owner=unsafe{GetParent(self.types)}.context("文件类型控件父窗口不可用")?;
                     send(owner,WM_COMMAND,1136|((CBN_SELCHANGE as usize)<<16),self.types.0 as isize).context("文件类型通知失败")?;
@@ -276,7 +303,7 @@ impl Drop for Session{fn drop(&mut self){self.restore();if self.worker.as_ref().
 pub struct Bridge{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>}
 impl Bridge{
     pub fn start(profile:&Path)->Result<Option<Self>>{
-        if crate::edition::DESKTOP_ONLY{return Ok(None);}
+        if crate::edition::desktop_only(){return Ok(None);}
         let profile=profile.to_path_buf();let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
         let worker=thread::Builder::new().name("zsdesk-file-dialogs".into()).spawn(move||{let _=run(&profile,&signal);})?;
         Ok(Some(Self{stop,worker:Some(worker)}))
@@ -309,7 +336,7 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
             Event::Ready{token,window}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
                 trace(format!("TRACE ready token={token}"));
                 session.picker=Some(window);
-                if enabled&&session.source.matches()&&session.early.as_ref().is_none_or(watcher::Claim::active){
+                if enabled&&!session.fallback&&session.source.matches()&&session.early.as_ref().is_none_or(watcher::Claim::active){
                     let dialog = session.source.hwnd();
                     let part = parts(dialog);
                     if part.name != session.name || dialog_kind(dialog, &part, automation.as_ref()) != Some(session.kind) {
@@ -343,8 +370,9 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                 }else{session.close_picker();}
             },
             Event::UseOriginal{token}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
-                if !returning.contains_key(&token) && !session.fallback{
-                    session.close_picker();last_kind=Some("native");last_preservation=Some("user-requested-native");
+                if !session.fallback {
+                    returning.remove(&token);
+                    session.return_to_caller();last_kind=Some("native");last_preservation=Some("user-requested-native");
                 }
             },
             Event::Submit{token,outcome}=>if let Some(session)=sessions.iter_mut().find(|session|session.token==token){
@@ -372,6 +400,17 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                     }
                     index+=1;continue;
                 }
+                let prompt = visible_caller_prompt(session.source.hwnd()).is_some();
+                if return_to_native(pending.started.elapsed(), prompt) {
+                    session.return_to_caller();
+                    returning.remove(&token);
+                    last_kind = Some("native");
+                    last_confirmation = Some("native-fallback");
+                    last_preservation = Some(if prompt { "caller-prompt" } else { "caller-timeout" });
+                    preserved_native += 1;
+                    index += 1;
+                    continue;
+                }
                 if pending.started.elapsed()>=Duration::from_millis(150)&&unsafe{IsWindowEnabled(session.source.hwnd())}.as_bool(){
                     if let Some(target)=pending.folder_navigation.as_ref(){
                         let native=parts(session.source.hwnd());let location=text(native.address).and_then(|value|initial_location(&value));
@@ -388,13 +427,10 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
                         }
                     }
                 }
-                if !pending.reported_wait&&pending.started.elapsed()>=Duration::from_secs(2){
+                if !pending.reported_wait&&pending.started.elapsed()>=RETURN_NOTICE{
                     last_confirmation=Some("awaiting_caller");
                     pending.reported_wait=true;last_error=Some("原程序尚未确认选择结果，选择窗口保持打开".into());
                     if let Some(window)=session.picker{let _=crate::window::picker::native_reply(window,token,NativeReply::Waiting);}
-                }
-                if matches!(pending.outcome,Outcome::Cancelled)&&pending.started.elapsed()>=Duration::from_secs(8){
-                    last_error=Some("原程序未响应取消，已恢复原选择窗口".into());session.close_picker();
                 }
             }
             session.poll(enabled);if session.fallback{returning.remove(&token);}index+=1;
@@ -492,6 +528,14 @@ fn run(profile:&Path,stop:&AtomicBool)->Result<()>{
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn caller_validation_is_bounded_without_resubmitting_an_upload() {
+        assert!(!return_to_native(Duration::from_millis(100), true));
+        assert!(return_to_native(Duration::from_millis(250), true));
+        assert!(!return_to_native(RETURN_NOTICE, false));
+        assert!(return_to_native(RETURN_TIMEOUT, false));
+        assert!(return_to_native(Duration::from_secs(60), false));
+    }
     #[test]fn profile_breadcrumb_resolves_the_localized_shell_display_name()->Result<()>{
         unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.ok()?;
         struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}

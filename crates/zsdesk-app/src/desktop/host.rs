@@ -443,9 +443,8 @@ impl DesktopHost {
     /// themed edition chose one), like the file manager's own menus.
     pub fn menu_dark(&self) -> bool {
         use zsdesk_core::model::explorer::ColorScheme;
-        let scheme = if crate::edition::THEMED {
-            crate::storage::load(&self.explorer_config).map(|session| session.ui.appearance.color_scheme).unwrap_or(ColorScheme::System)
-        } else { ColorScheme::System };
+        let scheme = crate::storage::load(&self.explorer_config)
+            .map(|session| session.ui.appearance.color_scheme).unwrap_or(ColorScheme::System);
         match scheme { ColorScheme::Dark => true, ColorScheme::Light => false, ColorScheme::System => zsdesk_windows::theme::system_dark_mode() }
     }
 
@@ -2317,7 +2316,7 @@ impl DesktopHost {
             rules.push(entry(zsdesk_core::i18n::text("收取未分类项目"), "catch-all", true, fence.catch_all));
             items.push(submenu(zsdesk_core::i18n::text("自动收取"), rules));
         } else {
-            items.push(entry(if crate::edition::DESKTOP_ONLY{zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-explorer", true, false));
+            items.push(entry(if crate::edition::desktop_only(){zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-explorer", true, false));
             items.push(entry(zsdesk_core::i18n::text("返回上一级"), "browse-up", fence.browse.is_some(), false));
             items.push(entry(zsdesk_core::i18n::text("更改映射的文件夹…"), "change-folder", true, false));
             items.push(entry(zsdesk_core::i18n::text("刷新"), "refresh", true, false));
@@ -2369,7 +2368,7 @@ impl DesktopHost {
             // in its settings menu, so the two can be chosen independently.
             entry(zsdesk_core::i18n::text("登录 Windows 时启动桌面格子"), "autostart", true, autostart),
             MenuItemSpec::Separator,
-            entry(if crate::edition::DESKTOP_ONLY{zsdesk_core::i18n::text("打开系统资源管理器")}else{zsdesk_core::i18n::text("打开 ZSDesk 文件管理器")}, "open-zsdesk", true, false),
+            entry(if crate::edition::desktop_only(){zsdesk_core::i18n::text("打开系统资源管理器")}else{zsdesk_core::i18n::text("打开 ZSDesk 文件管理器")}, "open-zsdesk", true, false),
             entry(zsdesk_core::i18n::text("退出桌面格子"), "quit", true, false),
         ]
     }
@@ -2526,7 +2525,7 @@ impl DesktopHost {
         }
         if focused.is_some_and(|e| e.is_container() && e.path.is_some()) {
             if !fence.is_desktop() { items.push(entry(zsdesk_core::i18n::text("在格子中打开"), "open-in-fence", true, false)); }
-            items.push(entry(if crate::edition::DESKTOP_ONLY{zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-in-zsdesk", true, false));
+            items.push(entry(if crate::edition::desktop_only(){zsdesk_core::i18n::text("在系统资源管理器中打开")}else{zsdesk_core::i18n::text("在 ZSDesk 中打开")}, "open-in-zsdesk", true, false));
         }
         if fence.is_desktop() {
             let mut targets: Vec<MenuItemSpec> = self.config.fences.iter().filter(|f| f.is_desktop() && f.id != id)
@@ -2671,7 +2670,7 @@ impl DesktopHost {
     }
 
     fn open_explorer_args(&self, args: &[std::ffi::OsString]) {
-        if crate::edition::DESKTOP_ONLY{
+        if crate::edition::desktop_only(){
             let target=args.first().cloned().unwrap_or_else(||"shell:MyComputerFolder".into());
             if let Err(error)=crate::app::open_original_explorer(target){self.notify_error(&zsdesk_core::tr_format!("无法打开文件夹：{error:#}", error=error));}
             return;

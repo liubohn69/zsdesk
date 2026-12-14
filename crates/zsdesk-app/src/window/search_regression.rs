@@ -246,7 +246,10 @@ fn side_tabs(runner: &OwnedRunner, output: &Path) -> Result<Value> {
             (POINT { x: current.rect.x + state.s(36), y: current.rect.y + current.rect.height / 2 },
                 POINT { x: target.rect.x + state.s(36), y: target.rect.y + target.rect.height / 2 }, target.index,
                 state.session.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
-                POINT { x: state.layout.address.x + 5, y: target.rect.y + target.rect.height / 2 })
+                // Test the gutter, not the tear-off zone 48 DIP beyond the
+                // strip, where releasing intentionally launches a new window.
+                POINT { x: if placement == TabPlacement::Left { panel.right() + state.s(6) }
+                    else { panel.x - state.s(6) }, y: target.rect.y + target.rect.height / 2 })
         };
         send(runner.hwnd, WM_LBUTTONDOWN, 1, packed(from));
         send(runner.hwnd, WM_MOUSEMOVE, 1, packed(outside));
@@ -314,7 +317,11 @@ fn search_close_race(runner: &OwnedRunner) -> Result<Value> {
         let state = runner.slot.borrow();
         let state = state.as_ref().unwrap();
         ensure!(!state.search_panel.open, "Escape left the search card open");
-        ensure!(state.queued.as_ref().is_some_and(|request| request.tab.current() == &original), "closing pending Search did not queue the original folder");
+        // Leaving ResultsFolder retires that browser immediately. The return
+        // can already be pending in the replacement view rather than queued.
+        ensure!(state.queued.as_ref().or(state.pending.as_ref()).is_some_and(|request|
+            request.tab.id == state.session.active_tab().id && request.tab.current() == &original),
+            "closing pending Search did not request the original folder");
         ensure!(state.fast_search.is_none(), "closing search started a backend");
     }
     wait_navigation(runner)?;
@@ -397,7 +404,7 @@ fn search_tab_state(runner: &OwnedRunner, output: &Path) -> Result<Value> {
     {
         let state = runner.slot.borrow();
         let state = state.as_ref().unwrap();
-        ensure!(state.queued.as_ref().is_some_and(|request| request.tab.id == 101 && request.tab.current() == &origin_a), "first tab closed into another tab's origin");
+        ensure!(state.queued.as_ref().or(state.pending.as_ref()).is_some_and(|request| request.tab.id == 101 && request.tab.current() == &origin_a), "first tab closed into another tab's origin");
     }
     command(runner.hwnd, Command::NextTab);
     ensure!(navigation::window_text(edit) == "beta", "closing the first search cleared the second tab's query");
@@ -405,7 +412,7 @@ fn search_tab_state(runner: &OwnedRunner, output: &Path) -> Result<Value> {
     {
         let mut state = runner.slot.borrow_mut();
         let state = state.as_mut().unwrap();
-        ensure!(state.queued.as_ref().is_some_and(|request| request.tab.id == 102 && request.tab.current() == &origin_b), "second tab did not return to its own origin");
+        ensure!(state.queued.as_ref().or(state.pending.as_ref()).is_some_and(|request| request.tab.id == 102 && request.tab.current() == &origin_b), "second tab did not return to its own origin");
         ensure!(state.fast_search.is_none() && state.fast_generation == 0, "closing tab searches started a query worker");
         // These are synthetic pending records: no Shell completion is expected.
         state.pending = None;

@@ -66,12 +66,32 @@ fn uxtheme_ordinal(ordinal: usize) -> Option<unsafe extern "system" fn() -> isiz
 
 static MENUS_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this process's application menus use the dark theme (the file
-/// window's color scheme, as last applied).
-pub fn menus_dark() -> bool { MENUS_DARK.load(std::sync::atomic::Ordering::Relaxed) && !high_contrast() }
+// Window STAs can use different schemes. Capture the scheme on the owning
+// thread, before moving an extension request to an asynchronous worker.
+thread_local! {
+    static MENU_SCHEME: std::cell::Cell<Option<zsdesk_core::model::explorer::ColorScheme>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn menu_scheme() -> zsdesk_core::model::explorer::ColorScheme {
+    MENU_SCHEME.with(|scheme| scheme.get().unwrap_or_default())
+}
+
+pub fn menus_dark() -> bool {
+    use zsdesk_core::model::explorer::ColorScheme;
+    if high_contrast() { return false; }
+    match MENU_SCHEME.with(std::cell::Cell::get) {
+        Some(ColorScheme::Dark) => true,
+        Some(ColorScheme::Light) => false,
+        Some(ColorScheme::System) => system_dark_mode(),
+        None => MENUS_DARK.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 /// Lets Shell views, trees and menus in this process use dark visuals.
 pub fn allow_dark_mode(dark: bool) {
+    use zsdesk_core::model::explorer::ColorScheme;
+    MENU_SCHEME.with(|scheme| scheme.set(Some(if dark { ColorScheme::Dark } else { ColorScheme::Light })));
     let dark=dark&&!high_contrast();
     MENUS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
     if let Some(proc) = uxtheme_ordinal(135) {
@@ -86,7 +106,12 @@ pub fn allow_dark_mode(dark: bool) {
 
 /// Configures process-local Shell colors without changing Windows preferences.
 pub fn configure_color_scheme(scheme: zsdesk_core::model::explorer::ColorScheme) -> bool {
-    if high_contrast(){allow_dark_mode(false);return false;}
+    if high_contrast() {
+        allow_dark_mode(false);
+        MENU_SCHEME.with(|value| value.set(Some(scheme)));
+        return false;
+    }
+    MENU_SCHEME.with(|value| value.set(Some(scheme)));
     use zsdesk_core::model::explorer::ColorScheme;
     let dark = match scheme { ColorScheme::System => system_dark_mode(), ColorScheme::Light => false, ColorScheme::Dark => true };
     MENUS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);

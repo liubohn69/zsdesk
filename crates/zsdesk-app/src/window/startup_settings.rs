@@ -61,7 +61,7 @@ pub(crate) fn show(profile: &std::path::Path, owner: super::HWND, anchor: Option
     };
     let main_startup = control::main_window_startup::enabled(profile);
     let desktop_config = profile.with_file_name("desktop-fences.json");
-    let desktop_startup = crate::edition::DESKTOP.then(|| crate::desktop::startup_enabled(&desktop_config));
+    let desktop_startup = crate::edition::desktop().then(|| crate::desktop::startup_enabled(&desktop_config));
     let spec = settings_menu(&preferences, main_startup.as_ref().ok().copied(),
         desktop_startup.as_ref().map(|result| result.as_ref().ok().copied()));
     if let Err(error) = &main_startup { report(zsdesk_core::tr_format!("无法读取主窗口登录启动设置：{error:#}", error=error)); }
