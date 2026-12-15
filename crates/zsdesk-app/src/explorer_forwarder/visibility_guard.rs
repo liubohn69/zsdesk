@@ -242,11 +242,16 @@ impl Watcher {
                 else{refresh_frame(window);}
             }return;
         }
-        if self.entries.len()>=MAX_LEASES{return;}
         let mut pid=0;let tid=unsafe{GetWindowThreadProcessId(window,Some(&mut pid))};
         if self.known.contains(&(key,pid,tid)){return;}
+        let bypass = shift_down();
+        // A pre-show activation can arrive while the new frame is disabled.
+        // Do not consume its first real SHOW. A visible or bypassed window
+        // must never become eligible later just because it regains focus.
+        if !bypass && !unsafe { IsWindowVisible(window) }.as_bool()
+            && !unsafe { IsWindowEnabled(window) }.as_bool() { return; }
         self.known.insert((key,pid,tid));
-        if shift_down()||modal(window)||native_tab_count(window)>1{return;}
+        if bypass || self.entries.len()>=MAX_LEASES || modal(window) || native_tab_count(window)>1 {return;}
         let Some(identity)=identity(window)else{return;};
         let original_style=unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32;
         if original_style&WS_EX_LAYERED.0!=0{return;}

@@ -155,7 +155,7 @@ pub(super) fn install(){
     menu::set_diagnostic_delegate(Some(|phase,status|super::diagnostics::record("context-menu",phase,Some(status.0))));
 }
 #[cfg(test)]pub(super) fn active_pid(owner:HWND)->Option<u32>{ACTIVE.with(|active|active.borrow().get(&(owner.0 as isize)).and_then(|session|session.client.pid()))}
-#[cfg(test)]pub(super) fn request_active(owner:HWND)->bool{ACTIVE.with(|active|active.borrow().contains_key(&(owner.0 as isize)))}
+pub(super) fn request_active(owner:HWND)->bool{ACTIVE.with(|active|active.try_borrow().map_or(true,|pending|pending.contains_key(&(owner.0 as isize))))}
 #[cfg(test)]pub(super) fn selected_identities(view:&IShellView)->windows::core::Result<Vec<Vec<u8>>>{snapshot(view)}
 fn background_pidl(view:&IShellView)->windows::core::Result<Vec<u8>>{
     let folder:IFolderView2=view.cast()?;let persistent:IPersistFolder2=unsafe{folder.GetFolder()?};

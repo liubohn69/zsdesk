@@ -287,6 +287,63 @@ fn same_cut_selection(a:&[PathBuf],b:&[PathBuf])->bool{
     let keys=|paths:&[PathBuf]|{let mut keys:Vec<_>=paths.iter().map(|p|completion_key(p)).collect();keys.sort_unstable();keys};
     keys(a)==keys(b)
 }
+// Some classic DefViews report S_OK from SetClipboard without updating
+// LVIS_CUT. Only supplement the missing visual state on their own list.
+// DirectUI continues to use IShellFolderView's native cut handling.
+mod cut_feedback {
+    use super::*;
+    use windows::Win32::{Foundation::LRESULT, UI::{
+        Controls::{LVIS_CUT, LVITEMW, LVM_GETNEXTITEM, LVM_GETITEMSTATE,
+            LVM_SETITEMSTATE, LVM_GETSELECTEDCOUNT, LVNI_SELECTED},
+        WindowsAndMessaging::{FindWindowExW, KillTimer, SendMessageW, SetTimer, WM_NCDESTROY, WM_TIMER},
+    }};
+    const ID: usize = 0x5a53_4354;
+
+    fn state(list: HWND, index: usize, cut: bool) {
+        let item = LVITEMW { stateMask: LVIS_CUT, state: if cut { LVIS_CUT } else { Default::default() },
+            ..Default::default() };
+        unsafe { SendMessageW(list, LVM_SETITEMSTATE, Some(WPARAM(index)), Some(LPARAM(&item as *const _ as isize))); }
+    }
+
+    unsafe extern "system" fn watch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, sequence: usize) -> LRESULT {
+        if msg == WM_NCDESTROY || (msg == WM_TIMER && wp.0 == id && unsafe { GetClipboardSequenceNumber() } as usize != sequence) {
+            let _ = unsafe { KillTimer(Some(hwnd), id) };
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(watch), id) };
+            if msg == WM_TIMER { state(hwnd, usize::MAX, false); return LRESULT(0); }
+        }
+        if msg == WM_TIMER && wp.0 == id { return LRESULT(0); }
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+
+    pub(super) fn mark(view: HWND, count: usize) {
+        let Ok(list) = (unsafe { FindWindowExW(Some(view), None, w!("SysListView32"), PCWSTR::null()) }) else { return; };
+        if count == 0 || count > MAX_ITEMS || !owns_view_thread(list)
+            || unsafe { SendMessageW(list, LVM_GETSELECTEDCOUNT, None, None) }.0 as usize != count { return; }
+        let seq = unsafe { GetClipboardSequenceNumber() } as usize;
+        let mut row = usize::MAX;
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            let next = unsafe { SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(row)), Some(LPARAM(LVNI_SELECTED as isize))) }.0;
+            if next < 0 || (row != usize::MAX && next as usize <= row) { return; }
+            row = next as usize;
+            rows.push(row);
+        }
+        let mut old = 0;
+        let previous = unsafe { GetWindowSubclass(list, Some(watch), ID, Some(&mut old)) }.as_bool();
+        if !previous && rows.iter().all(|&index| unsafe {
+            SendMessageW(list, LVM_GETITEMSTATE, Some(WPARAM(index)), Some(LPARAM(LVIS_CUT.0 as isize)))
+        }.0 != 0) { return; }
+        if seq == 0 || unsafe { GetClipboardSequenceNumber() } as usize != seq { return; }
+        if !unsafe { SetWindowSubclass(list, Some(watch), ID, seq) }.as_bool() { return; }
+        if unsafe { SetTimer(Some(list), ID, 250, None) } == 0 {
+            let _ = unsafe { RemoveWindowSubclass(list, Some(watch), ID) };
+            return;
+        }
+        if previous { state(list, usize::MAX, false); }
+        for item in rows { state(list, item, true); }
+    }
+}
+
 pub fn copy_view(view:&IShellView,owner:HWND,cut:bool)->Result<()>{
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let paths = selected_paths(view)?;
@@ -311,6 +368,9 @@ pub fn copy_view(view:&IShellView,owner:HWND,cut:bool)->Result<()>{
                 // ShellFolderView_SetClipboard specifies DWORD(-2) for a cut.
                 const CUT_TO_CLIPBOARD: u32 = -2i32 as u32;
                 unsafe { SHShellFolderView_Message(hwnd, SFVM_SETCLIPBOARD, LPARAM(CUT_TO_CLIPBOARD as isize)); }
+            }
+            if unsafe { clipboard_object_status(data.as_raw()) } == windows::Win32::Foundation::S_OK {
+                cut_feedback::mark(hwnd, paths.len());
             }
             use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
             let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };

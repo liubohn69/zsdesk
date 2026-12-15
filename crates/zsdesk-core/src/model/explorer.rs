@@ -450,6 +450,40 @@ pub struct TabStyle {
 #[serde(rename_all = "snake_case")]
 pub enum FileSizeUnit { #[default] System, Automatic, Megabytes, Gigabytes }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderSource { Files, Bookmarks, Tree, AddressMenu }
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NewTabSources {
+    pub files: bool,
+    pub bookmarks: bool,
+    pub tree: bool,
+    pub address_menu: bool,
+}
+
+impl NewTabSources {
+    pub fn uniform(on: bool) -> Self {
+        Self { files: on, bookmarks: on, tree: on, address_menu: on }
+    }
+    pub fn enabled(self, source: FolderSource) -> bool {
+        match source {
+            FolderSource::Files => self.files,
+            FolderSource::Bookmarks => self.bookmarks,
+            FolderSource::Tree => self.tree,
+            FolderSource::AddressMenu => self.address_menu,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigationSpacing { #[default] System, Compact, Normal, Relaxed }
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigationStyle { #[default] System, Classic, Modern }
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExplorerUi {
@@ -470,6 +504,11 @@ pub struct ExplorerUi {
     pub right_click_close_tab: bool,
     /// Open user-invoked folders in a new tab. History and picker navigation stay in place.
     pub open_folders_in_new_tab: bool,
+    /// Missing in 0.4.8. A uniform policy stays readable by older versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_tab_sources: Option<NewTabSources>,
+    pub navigation_spacing: NavigationSpacing,
+    pub navigation_style: NavigationStyle,
     pub file_size_unit: FileSizeUnit,
     pub confirm_close_tab: bool,
     pub confirm_close_window: bool,
@@ -540,6 +579,13 @@ pub struct SearchPreferences {
     pub idle_seconds:u32,pub everything_executable:Option<PathBuf>,pub folder_sizes:bool,
 }
 impl ExplorerUi{
+    pub fn tab_sources(&self) -> NewTabSources {
+        self.new_tab_sources.unwrap_or_else(|| NewTabSources::uniform(self.open_folders_in_new_tab))
+    }
+    pub fn set_tab_sources(&mut self, sources: NewTabSources) {
+        self.open_folders_in_new_tab = sources == NewTabSources::uniform(true);
+        self.new_tab_sources = (sources != NewTabSources::uniform(self.open_folders_in_new_tab)).then_some(sources);
+    }
     pub fn interface_dpi(&self,monitor_dpi:u32)->u32{
         ((monitor_dpi.max(96) as u64*u64::from(self.interface_text_percent.clamp(100,150))+50)/100).min(u32::MAX as u64) as u32
     }
@@ -552,10 +598,28 @@ impl ExplorerUi{
         self.everything_executable=prefs.everything_executable.clone();self.everything_folder_sizes=prefs.folder_sizes;}
 }
 
+#[test]
+fn new_tab_defaults_migrate_from_one_flag_and_round_trip_mixed_sources() {
+    for old in [true, false] {
+        let mut ui: ExplorerUi = serde_json::from_value(serde_json::json!({"open_folders_in_new_tab":old})).unwrap();
+        assert_eq!(ui.tab_sources(), NewTabSources::uniform(old));
+        assert_eq!(ui.navigation_spacing, NavigationSpacing::System);
+        assert_eq!(ui.navigation_style, NavigationStyle::System);
+        let mixed = NewTabSources { bookmarks:true, tree:true, ..Default::default() };
+        ui.set_tab_sources(mixed);
+        let stored: ExplorerUi = serde_json::from_slice(&serde_json::to_vec(&ui).unwrap()).unwrap();
+        assert_eq!(stored.tab_sources(), mixed);
+        ui.set_tab_sources(NewTabSources::uniform(old));
+        assert!(ui.new_tab_sources.is_none());
+        assert_eq!(ui.open_folders_in_new_tab, old);
+    }
+}
+
 impl Default for ExplorerUi {
     fn default() -> Self {
         Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
-            double_click_close_tab:true, right_click_close_tab:false, open_folders_in_new_tab:false, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
+            double_click_close_tab:true, right_click_close_tab:false, open_folders_in_new_tab:false, new_tab_sources:None,
+            navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             confirm_close_tab:false, confirm_close_window:false,
             close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
             show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),

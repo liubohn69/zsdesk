@@ -22,6 +22,7 @@ pub(super) struct InactivePane {
     search_scope: Option<ShellLocation>,
     search_result: Option<ShellLocation>,
     browser_role: BrowserRole,
+    bin_contents: BinContents,
     pub(super) native_theme_dark:Option<bool>,
     fast_search: Option<crate::fast_search::FastSearch>,
     fast_generation: u64,
@@ -42,7 +43,7 @@ impl Default for InactivePane {
         Self { browser:None, browser_source:0, folder_sizes:Default::default(), view_hwnd:HWND::default(), navigation_epoch:0, pending:None,
             queued:None, shown_tab:None, closed_tabs:Vec::new(), view_status:ViewStatus::default(),
             view_mode:(0,0), search_panel:Default::default(), search_scope:None, search_result:None,
-            browser_role:BrowserRole::Fresh,native_theme_dark:None, fast_search:None, fast_generation:0, fast_submitted:None,
+            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None, fast_search:None, fast_generation:0, fast_submitted:None,
             fast_found:0, search_progress:None, fast_events:Default::default(), fast_reset_pending:false,
             fast_clearing:None, fast_restore:None, wheel_remainder:0, deferred_selection:None, open_requests:Default::default() }
     }
@@ -119,6 +120,13 @@ impl WindowState {
             if cfg!(test) { ExplorerBrowserHost::create_transient_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
             else { ExplorerBrowserHost::create_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
         }?;
+        #[cfg(test)]
+        if matches!(self.current_location(), ShellLocation::Shell { parsing_name, .. }
+            if zsdesk_windows::shell::is_recycle_bin_name(parsing_name))
+        {
+            // Keep the native regression's empty bin isolated from user rows.
+            browser.set_picker("\0", true, false);
+        }
         browser.use_list_renderer(size_units::needs_list(&self.session.ui));
         if !cfg!(test) { browser.set_view_state_name(&view_memory::property_bag_name(&self.config_path))?; }
         browser.set_context_menu_options(crate::context_preferences::native(&self.session.ui.context_menu));
@@ -132,7 +140,7 @@ impl WindowState {
         let other=&mut self.other_pane;
         macro_rules! swap { ($($field:ident),+ $(,)?) => { $(std::mem::swap(&mut self.$field,&mut other.$field);)+ }; }
         swap!(browser,browser_source,folder_sizes,view_hwnd,navigation_epoch,pending,queued,shown_tab,closed_tabs,view_status,
-            view_mode,search_panel,search_scope,search_result,browser_role,native_theme_dark,fast_search,fast_generation,
+            view_mode,search_panel,search_scope,search_result,browser_role,bin_contents,native_theme_dark,fast_search,fast_generation,
             fast_submitted,fast_found,search_progress,fast_events,fast_reset_pending,fast_clearing,
             fast_restore,wheel_remainder,deferred_selection,open_requests);
         std::mem::swap(&mut self.session.tabs,&mut self.session.secondary_pane.tabs);
@@ -228,7 +236,7 @@ impl WindowState {
         let other=source!=self.browser_source;
         if other && (source!=self.other_pane.browser_source || self.other_pane.browser.is_none()){return;}
         if other {self.background_pane=true;self.swap_pane_runtime();self.relayout();}
-        unsafe{self.open_folder(location, false);}
+        unsafe{self.open_folder(location, FolderSource::Files);}
         if other {self.swap_pane_runtime();self.background_pane=false;self.relayout();self.position_children();unsafe{self.update_address();}}
     }
 
@@ -348,6 +356,68 @@ impl WindowState {
         }
         self.routing_pane_message=false;
         result
+    }
+
+    pub(super) fn poll_empty_bins(&mut self) {
+        if self.browser_role == BrowserRole::RecycleBin { self.release_empty_bin(); }
+        if self.session.ui.dual_pane && self.other_pane.browser.is_some()
+            && self.other_pane.browser_role == BrowserRole::RecycleBin
+        {
+            self.background_pane = true;
+            self.swap_pane_runtime();
+            let old_source = self.browser_source;
+            self.release_empty_bin();
+            let replaced = old_source != self.browser_source;
+            self.swap_pane_runtime();
+            self.background_pane = false;
+            if replaced { self.relayout(); self.position_children(); }
+        }
+    }
+
+    fn release_empty_bin(&mut self) {
+        if self.destroyed || self.session_ending || self.pending.is_some() || self.queued.is_some()
+            || self.shown_tab != Some(self.session.active_tab().id) || self.picker.is_some()
+            || !matches!(self.current_location(), ShellLocation::Shell { parsing_name, .. }
+                if zsdesk_windows::shell::is_recycle_bin_name(parsing_name))
+            || context_menu::request_active(self.hwnd)
+        { return; }
+        let count = self.browser.as_ref().and_then(ExplorerBrowserHost::settled_item_count);
+        if !self.bin_contents.observe(count) { return; }
+
+        // Replace this one host so DefView releases its enumerator, item
+        // identities and thumbnails. Keep column layout, never deleted PIDLs.
+        let layout = self.browser.as_ref().and_then(|host| unsafe { host.current_view() }.ok())
+            .and_then(|view| zsdesk_windows::shell::capture_background_layout(&view));
+        let had_focus = !self.view_hwnd.is_invalid() && unsafe { IsChild(self.view_hwnd, GetFocus()) }.as_bool();
+        let restore_focus = had_focus && !self.background_pane;
+        // Create the replacement before retiring the existing view so a
+        // failed allocation cannot leave a blank file pane.
+        let source = self.browser_source;
+        let previous = self.view_hwnd;
+        if self.background_pane { std::mem::swap(&mut self.layout.browser, &mut self.layout.other_browser); }
+        let created = self.create_browser();
+        if self.background_pane { std::mem::swap(&mut self.layout.browser, &mut self.layout.other_browser); }
+        let replacement = match created {
+            Ok(host) => host,
+            Err(error) => {
+                self.browser_source = source;
+                self.view_hwnd = previous;
+                self.bin_contents.populated = true;
+                diagnostics::record("recycle-bin", "recreate-failed", Some(error.code().0));
+                return;
+            }
+        };
+        zsdesk_windows::shell::file_transfer::clear_origin(previous);
+        self.session.active_tab_mut().view = layout;
+        self.browser = Some(replacement);
+        self.browser_role = BrowserRole::Fresh;
+        self.view_status = ViewStatus::default();
+        self.icons.clear();
+        self.release_idle_graphics();
+        zsdesk_windows::gfx::reclaim_unused_heap_pages();
+        unsafe { self.navigate_current(); }
+        if restore_focus { post(self.hwnd, WM_ACTION, ACTION_FOCUS_VIEW, 0); }
+        diagnostics::record("recycle-bin", "empty-view-released", None);
     }
 
     pub(super) fn poll_pane_searches(&mut self) {

@@ -32,7 +32,9 @@ fn settled(runner:&Runner)->Result<()> {
         pump(runner.hwnd,25);
         let state=runner.slot.borrow();let state=state.as_ref().context("window closed")?;
         if state.pending.is_none() && state.queued.is_none() && state.shown_tab==Some(state.session.active_tab().id) { return Ok(()); }
-        ensure!(Instant::now()<end,"navigation timed out");
+        ensure!(Instant::now()<end,"navigation timed out: pending={} queued={} shown={:?} expected={} role_bin={} status={}",
+            state.pending.is_some(), state.queued.is_some(), state.shown_tab, state.session.active_tab().id,
+            state.browser_role == BrowserRole::RecycleBin, state.status);
     }
 }
 fn create(output:&Path)->Result<Runner> {
@@ -152,6 +154,148 @@ fn bookmark_and_address_navigation(runner: &Runner, output: &Path) -> Result<()>
     Ok(())
 }
 
+fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
+    use zsdesk_core::model::explorer::{Bookmark, ColorScheme};
+    fs::create_dir_all(output)?;
+    let runner = create(output)?;
+    let first = path(&runner);
+    let second = output.join("收藏测试");
+    let third = output.join("树测试");
+    for dir in [&second,&third] { fs::create_dir_all(dir)?; }
+    {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        state.session.bookmarks = vec![Bookmark::link(1, "target".into(), ShellLocation::Path(second.clone()), None)];
+        state.session.ui.show_bookmarks = true;
+        unsafe { state.rebuild_bookmarks(); }
+        for id in ["open-in-tab-tree","open-in-tab-bookmarks","navigation-spacing-relaxed","navigation-style-modern"] {
+            state.apply_interface_choice(id);
+        }
+        unsafe { state.open_bookmark(0, false); }
+    }
+    settled(&runner)?;
+    ensure!(path(&runner).as_path()==Some(second.as_path()), "bookmark did not open");
+    let opened = |count| runner.slot.borrow().as_ref().unwrap().session.tabs.len() == count;
+    ensure!(opened(2), "bookmark default did not open a new tab");
+    let tree = Box::into_raw(Box::new(ShellLocation::Path(third.clone())));
+    unsafe { SendMessageW(runner.hwnd, WM_TREE_NAVIGATE, None, Some(LPARAM(tree as isize))); }
+    settled(&runner)?;
+    ensure!(opened(3) && path(&runner).as_path()==Some(third.as_path()), "tree default did not open a new tab");
+    for (source,location) in [(FolderSource::Files,first.clone()),(FolderSource::AddressMenu,ShellLocation::Path(second.clone()))] {
+        unsafe { runner.slot.borrow_mut().as_mut().unwrap().open_folder(location.clone(), source); }
+        settled(&runner)?;
+        ensure!(opened(3) && path(&runner)==location, "other sources did not stay in the current tab");
+    }
+    for scheme in [ColorScheme::System,ColorScheme::Light,ColorScheme::Dark] {
+        let edit = {
+            let mut slot = runner.slot.borrow_mut();
+            let state = slot.as_mut().unwrap();
+            state.session.ui.appearance.color_scheme = scheme;
+            state.apply_theme();
+            unsafe { state.focus_address(); }
+            state.address_edit
+        };
+        pump(runner.hwnd, 40);
+        ensure!(unsafe { GetFocus() } == edit, "address edit did not receive focus");
+        let text = navigation::window_text(edit);
+        for (start, end) in [(0, -1), (2, 13)] {
+            unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end))); }
+            let original = unsafe { SendMessageW(edit, EM_GETSEL, None, None) };
+            let mut rect = RECT::default();
+            unsafe { GetClientRect(edit, &mut rect) }?;
+            let surface = Surface::new(rect.right,rect.bottom).context("selection DIB")?;
+            unsafe {
+                SendMessageW(edit, WM_PRINTCLIENT, Some(WPARAM(surface.dc.0 as usize)),
+                    Some(LPARAM((PRF_ERASEBKGND|PRF_CLIENT) as isize)));
+                let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+            }
+            let pixels = unsafe { std::slice::from_raw_parts(surface.bits, surface.pixel_bytes() as usize) };
+            let dark = runner.slot.borrow().as_ref().unwrap().dark;
+            let fill = if dark { [255,207,145] } else { [158,90,0] };
+            let mut ink = 0;
+            let mut tinted = 0;
+            for row in pixels.chunks_exact(rect.right as usize*4) {
+                let Some(left) = row.chunks_exact(4).position(|p|p[..3]==fill) else {continue;};
+                let right = row.chunks_exact(4).rposition(|p|p[..3]==fill).unwrap();
+                for p in row[left*4..(right+1)*4].chunks_exact(4) {
+                    if p[..3]==fill { tinted+=1; }
+                    if if dark {p[..3].iter().all(|v|*v<80)} else {p[..3].iter().all(|v|*v>205)} {ink+=1;}
+                    ensure!(p[3]==255, "selection transparency leaked into the DWM frame");
+                }
+            }
+            println!("address contrast={scheme:?}, {start}..{end}, background={tinted}, text={ink}");
+            ensure!(tinted>150 && ink>6, "no readable selection in {scheme:?}");
+            ensure!(original==unsafe { SendMessageW(edit,EM_GETSEL,None,None) } && navigation::window_text(edit)==text,
+                "selection painting changed the address");
+        }
+        runner.slot.borrow_mut().as_mut().unwrap().end_address_edit();
+    }
+    Ok(())
+}
+
+fn verify_bin_release(output: &Path) -> Result<()> {
+    fs::create_dir_all(output)?;
+    let runner = create(output).context("create bin fixture")?;
+    let active = path(&runner);
+    runner.slot.borrow_mut().as_mut().unwrap().toggle_dual_pane();
+    let ready = || -> Result<()> {
+        let deadline = Instant::now()+Duration::from_secs(8);
+        loop {
+            pump(runner.hwnd,25);
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            if state.other_pane.browser.as_ref().and_then(ExplorerBrowserHost::settled_item_count).is_some() && state.pending.is_none() { return Ok(()); }
+            ensure!(Instant::now()<deadline, "second pane did not settle");
+        }
+    };
+    ready()?;
+    {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        state.activate_pane(true);
+        // GetViewFlags is cached on first browse. Use a fresh host so the
+        // filter is present before Shell can enumerate any Recycle Bin rows.
+        state.session.active_tab_mut().replace_current(ShellLocation::Shell {
+            parsing_name:"shell:RecycleBinFolder".into(), title:"回收站".into(), pidl:None,
+        });
+        state.reset_browser_host()?;
+        unsafe { state.navigate_current(); }
+    }
+    settled(&runner).context("navigate right pane to bin")?;
+    pump(runner.hwnd,150);
+    let (retired, left, old_view) = {
+        let mut slot = runner.slot.borrow_mut();
+        let state = slot.as_mut().unwrap();
+        state.activate_pane(true);
+        let role = state.browser_role == BrowserRole::RecycleBin;
+        let count = state.browser.as_ref().unwrap().settled_item_count();
+        ensure!(role && count==Some(0), "expected an empty bin: role={role}, ready={}, empty={}",
+            count.is_some(), count==Some(0));
+        let old_view = state.view_hwnd;
+        // Model the previous nonempty observation without touching any deleted files.
+        state.bin_contents.observe(Some(200_000));
+        state.surface = Some(Surface::new(1024, 1024).context("fixture graphics")?);
+        let retired = state.browser_source;
+        state.activate_pane(false);
+        let left = state.browser_source;
+        state.poll_empty_bins();
+        ensure!(state.other_source()==retired, "released on a transient zero");
+        state.poll_empty_bins();
+        ensure!(state.other_source()!=retired && state.browser_source==left && !state.active_pane_right, "retired the wrong pane");
+        ensure!(state.surface.is_none(), "empty bin retained its backing surface");
+        (retired,left,old_view)
+    };
+    ready()?;
+    let mut slot=runner.slot.borrow_mut();
+    let state=slot.as_mut().unwrap();
+    let fresh = state.other_source();
+    ensure!(!unsafe{IsWindow(Some(old_view))}.as_bool(), "old bin view remained alive");
+    for _ in 0..3 { state.poll_empty_bins(); }
+    ensure!(state.other_source()==fresh && state.browser_source==left && state.current_location()==&active, "empty bin rebuilt repeatedly");
+    println!("bin-release old={retired} replacement={fresh} untouched={left}");
+    Ok(())
+}
+
 fn run(output:&Path)->Result<serde_json::Value> {
     unsafe { OleInitialize(None)?; }let _apartment=Apartment;
     let runner=create(output)?;
@@ -258,12 +402,38 @@ fn run(output:&Path)->Result<serde_json::Value> {
 #[test]
 #[ignore="Private-desktop side-button and Listary protocol test; requires ZSDESK_NATIVE_TEST_OUTPUT"]
 fn native_side_buttons_and_listary_folder_contract()->Result<()> {
-    let output=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join("integration-navigation");
+    isolated_navigation("integration-navigation", run)
+}
+
+#[test]
+#[ignore = "Real address edit pixels and per-source navigation on a private desktop"]
+fn native_tab_sources_and_address_selection_contrast() -> Result<()> {
+    isolated_navigation("sources", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        verify_source_modes_and_selection(root)?;
+        Ok(serde_json::json!({"tab_sources":true, "address_contrast":true}))
+    })
+}
+
+#[test]
+#[ignore = "Empty filtered Recycle Bin in the inactive pane, no file operations"]
+fn native_empty_bin_releases_only_the_inactive_view() -> Result<()> {
+    isolated_navigation("bin", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        verify_bin_release(root)?;
+        Ok(serde_json::json!({"retired_empty_view":true, "filtered_empty_bin":true}))
+    })
+}
+
+fn isolated_navigation(name: &str, exercise: fn(&Path) -> Result<serde_json::Value>) -> Result<()> {
+    let output=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join(name);
     ensure!(output.is_absolute(),"absolute output required");fs::create_dir_all(&output)?;
     let foreground=unsafe { GetForegroundWindow() };let name=wide(&format!("ZSDesk.IntegrationNavigation.{}",std::process::id()));
     let desktop=unsafe { CreateDesktopW(name.as_ptr(),ptr::null(),ptr::null(),0,0x000f00ff,ptr::null()) };
     ensure!(!desktop.is_null(),"private desktop creation failed");let raw=desktop as usize;let target=output.clone();
-    let checks=thread::spawn(move||->Result<serde_json::Value>{ensure!(unsafe { SetThreadDesktop(raw as*mut c_void) }!=0,"SetThreadDesktop failed");run(&target)}).join().map_err(|_|anyhow::anyhow!("native integration test panicked")).and_then(|result|result);
+    let checks=thread::spawn(move||->Result<serde_json::Value>{ensure!(unsafe { SetThreadDesktop(raw as*mut c_void) }!=0,"SetThreadDesktop failed");exercise(&target)}).join().map_err(|_|anyhow::anyhow!("native integration test panicked")).and_then(|result|result);
     let closed=unsafe { CloseDesktop(desktop) }!=0;let current=unsafe { GetForegroundWindow() };let mut pid=0;unsafe { GetWindowThreadProcessId(current,Some(&mut pid)); }
     let isolated=pid!=std::process::id();let report=serde_json::json!({"state":if checks.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":checks.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"test_did_not_activate":isolated,"foreground_unchanged":foreground==current,"desktop_switched":false});
     fs::write(output.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");checks?;ensure!(closed&&isolated,"desktop cleanup/isolation failed");Ok(())

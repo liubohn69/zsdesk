@@ -539,3 +539,41 @@ fn filesystem_cut_publishes_move_before_marking_the_source() -> anyhow::Result<(
         Ok(())
     })
 }
+
+
+#[test]
+#[ignore = "Run alone on a private window station with its own clipboard and ListView"]
+fn native_classic_cut_marks_only_selected_rows_until_clipboard_changes() -> anyhow::Result<()> {
+    with_private_transfer_station(&mut [false; 3], || {
+        use windows::Win32::UI::Controls::*;
+        unsafe { OleInitialize(None) }?;
+        let _apartment = Apartment;
+        unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES
+        }) }.ok()?;
+        let owner = window()?;
+        let list = Window(unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), w!("SysListView32"), None,
+            WS_CHILD | WINDOW_STYLE(LVS_REPORT), 0, 0, 500, 300, Some(owner.0), None, None, None) }?);
+        for i in 0..3 {
+            let item = LVITEMW { iItem: i, mask: LVIF_STATE, stateMask: LVIS_SELECTED,
+                state: if i == 1 { Default::default() } else { LVIS_SELECTED }, ..Default::default() };
+            ensure!(unsafe { SendMessageW(list.0, LVM_INSERTITEMW, None, Some(LPARAM(&item as *const _ as isize))) }.0 == i as isize);
+        }
+        let flags = |index| unsafe { SendMessageW(list.0, LVM_GETITEMSTATE, Some(WPARAM(index)),
+            Some(LPARAM((LVIS_CUT.0 | LVIS_SELECTED.0) as isize))) }.0 as u32;
+        let selected = LVIS_SELECTED.0;
+        let cut = LVIS_CUT.0;
+        set_text(owner.0,"isolated clipboard epoch A")?;
+        cut_feedback::mark(owner.0, 2);
+        ensure!([flags(0),flags(1),flags(2)] == [selected|cut,0,selected|cut], "cut feedback was not scoped to the selection");
+        set_text(owner.0,"isolated clipboard epoch B")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while flags(0) & cut != 0 {
+            ensure!(std::time::Instant::now() < deadline, "cut state survived a new clipboard");
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ensure!([flags(0),flags(1),flags(2)] == [selected,0,selected], "clearing cut flags also changed selection");
+        Ok(())
+    })
+}

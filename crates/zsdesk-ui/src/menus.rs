@@ -250,6 +250,18 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("隐藏分割线"),"navigation-divider-hidden",true,ui.navigation_divider==NavigationDivider::Hidden),
             ]),
         submenu(zsdesk_core::i18n::text("导航窗格选项"), vec![
+            submenu(zsdesk_core::i18n::text("项目间距"), vec![
+                entry(zsdesk_core::i18n::text("跟随系统"), "navigation-spacing-system", true, ui.navigation_spacing == NavigationSpacing::System),
+                entry(zsdesk_core::i18n::text("紧凑"), "navigation-spacing-compact", true, ui.navigation_spacing == NavigationSpacing::Compact),
+                entry(zsdesk_core::i18n::text("标准"), "navigation-spacing-normal", true, ui.navigation_spacing == NavigationSpacing::Normal),
+                entry(zsdesk_core::i18n::text("宽松"), "navigation-spacing-relaxed", true, ui.navigation_spacing == NavigationSpacing::Relaxed),
+            ]),
+            submenu(zsdesk_core::i18n::text("导航树样式"), vec![
+                entry(zsdesk_core::i18n::text("跟随系统"), "navigation-style-system", true, ui.navigation_style == NavigationStyle::System),
+                entry(zsdesk_core::i18n::text("经典（常显箭头）"), "navigation-style-classic", true, ui.navigation_style == NavigationStyle::Classic),
+                entry(zsdesk_core::i18n::text("现代（悬停箭头）"), "navigation-style-modern", true, ui.navigation_style == NavigationStyle::Modern),
+            ]),
+            MenuItemSpec::Separator,
             item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
             submenu(zsdesk_core::i18n::text("库"),vec![
@@ -267,7 +279,10 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     ])
 }
 
+use zsdesk_core::model::explorer::{NavigationSpacing, NavigationStyle, NewTabSources};
+
 fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
+    let sources = ui.tab_sources();
     use zsdesk_core::model::explorer::TabPlacement;
     group(zsdesk_core::i18n::text("标签页"), "settings-tabs", vec![
         entry(zsdesk_core::i18n::text("标签栏在上方"), "tab-placement-top", true, ui.tab_placement == TabPlacement::Top),
@@ -290,7 +305,14 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
         entry(zsdesk_core::i18n::text("右键直接关闭标签页"), "right-click-close-tab", true, ui.right_click_close_tab),
-        entry(zsdesk_core::i18n::text("默认在新标签页中打开"), "open-folders-new-tab", true, ui.open_folders_in_new_tab),
+        submenu(zsdesk_core::i18n::text("默认在新标签页中打开"), vec![
+            entry(zsdesk_core::i18n::text("全部来源"), "open-folders-new-tab", true, sources == NewTabSources::uniform(true)),
+            MenuItemSpec::Separator,
+            entry(zsdesk_core::i18n::text("收藏栏"), "open-in-tab-bookmarks", true, sources.bookmarks),
+            entry(zsdesk_core::i18n::text("导航窗格"), "open-in-tab-tree", true, sources.tree),
+            entry(zsdesk_core::i18n::text("文件列表与预览"), "open-in-tab-files", true, sources.files),
+            entry(zsdesk_core::i18n::text("地址栏子目录菜单"), "open-in-tab-address", true, sources.address_menu),
+        ]),
         entry(zsdesk_core::i18n::text("关闭标签页提示"), "confirm-close-tab", true, ui.confirm_close_tab),
         entry(zsdesk_core::i18n::text("关闭窗口提示"), "confirm-close-window", true, ui.confirm_close_window),
         submenu(zsdesk_core::i18n::text("新标签页打开位置"),vec![
@@ -407,7 +429,25 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "dual-pane" => ui.dual_pane = !ui.dual_pane,
         "double-click-close-tab" => ui.double_click_close_tab = !ui.double_click_close_tab,
         "right-click-close-tab" => ui.right_click_close_tab = !ui.right_click_close_tab,
-        "open-folders-new-tab" => ui.open_folders_in_new_tab = !ui.open_folders_in_new_tab,
+        "open-folders-new-tab" => ui.set_tab_sources(NewTabSources::uniform(ui.tab_sources() != NewTabSources::uniform(true))),
+        "open-in-tab-bookmarks" | "open-in-tab-tree" | "open-in-tab-files" | "open-in-tab-address" => {
+            let mut sources = ui.tab_sources();
+            let field = match choice {
+                "open-in-tab-bookmarks" => &mut sources.bookmarks,
+                "open-in-tab-tree" => &mut sources.tree,
+                "open-in-tab-files" => &mut sources.files,
+                _ => &mut sources.address_menu,
+            };
+            *field = !*field;
+            ui.set_tab_sources(sources);
+        }
+        "navigation-spacing-system" => ui.navigation_spacing = NavigationSpacing::System,
+        "navigation-spacing-compact" => ui.navigation_spacing = NavigationSpacing::Compact,
+        "navigation-spacing-normal" => ui.navigation_spacing = NavigationSpacing::Normal,
+        "navigation-spacing-relaxed" => ui.navigation_spacing = NavigationSpacing::Relaxed,
+        "navigation-style-system" => ui.navigation_style = NavigationStyle::System,
+        "navigation-style-classic" => ui.navigation_style = NavigationStyle::Classic,
+        "navigation-style-modern" => ui.navigation_style = NavigationStyle::Modern,
         "confirm-close-tab" => ui.confirm_close_tab = !ui.confirm_close_tab,
         "confirm-close-window" => ui.confirm_close_window = !ui.confirm_close_window,
         "double-click-blank-up"=>{
@@ -831,6 +871,24 @@ mod tests {
             assert_eq!((ui.confirm_close_tab, ui.confirm_close_window), (tab, window));
         }
         assert_eq!(ui, original);
+    }
+
+    #[test]
+    fn independent_tab_sources_and_tree_presentation() {
+        let mut ui = ExplorerUi::default();
+        let ids = nested_ids(&menu(vec![tab_settings(&ui)]));
+        for action in ["open-in-tab-files","open-in-tab-tree","open-in-tab-address","open-in-tab-bookmarks"] {
+            assert!(ids.contains(&action.to_owned()));
+        }
+        for action in ["open-in-tab-bookmarks","open-in-tab-tree","navigation-style-modern","navigation-spacing-relaxed"] {
+            assert!(apply_interface_setting(&mut ui, action));
+        }
+        assert_eq!(ui.tab_sources(), NewTabSources { bookmarks:true, tree:true, ..Default::default() });
+        assert_eq!((ui.navigation_style,ui.navigation_spacing), (NavigationStyle::Modern,NavigationSpacing::Relaxed));
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert_eq!(ui.tab_sources(), NewTabSources::uniform(true));
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert_eq!(ui.tab_sources(), NewTabSources::uniform(false));
     }
 
     #[test]

@@ -8,6 +8,7 @@ description = "ZSDesk Win32 / Shell / COM / Direct2D / DWM platform layer."
 
 [features]
 menu-visual-qa = []
+native-test-fixtures = []
 
 [dependencies]
 anyhow.workspace = true

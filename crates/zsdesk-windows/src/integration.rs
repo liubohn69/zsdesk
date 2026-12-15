@@ -28,6 +28,7 @@ pub const FOLDER_DDE_COMMAND:&str=r#"[Open("%V")]"#;
 const THIS_PC_CLASS:&str=r"CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const THIS_PC_ROOT:&str=r"Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 const RECYCLE_CLASS:&str=r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}";
+const BIN_OPEN: &str = r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open";
 const VERB_CLASSES: [&str; 5] = ["Directory", "Drive", r"Directory\Background",THIS_PC_CLASS,RECYCLE_CLASS];
 /// Classes whose default verb becomes ZSDesk in default mode.
 const DEFAULT_CLASSES: [&str; 4] = ["Directory", "Drive",THIS_PC_CLASS,RECYCLE_CLASS];
@@ -146,6 +147,18 @@ pub fn this_pc_enabled(exe:&Path)->bool{
         &&read_string(&format!(r"{THIS_PC_ROOT}\shell\{VERB}\command"),None).is_some_and(|value|command_points_to(&value,exe))
 }
 
+pub fn recycle_bin_enabled(exe: &Path) -> bool {
+    let shell = format!(r"{CLASSES}\{RECYCLE_CLASS}\shell");
+    let expected = format!("\"{}\" shell:RecycleBinFolder", exe.display());
+    read_string(&shell, None).as_deref() == Some(VERB)
+        && [format!(r"{shell}\{VERB}"), BIN_OPEN.to_owned()].into_iter().all(|verb| {
+            let key = format!(r"{verb}\command");
+            read_string(&key, None).is_some_and(|command| command.eq_ignore_ascii_case(&expected))
+                && read_string(&key, Some("DelegateExecute")).as_deref() == Some("")
+                && VERB_OVERRIDES.iter().all(|name| read_checked(&verb, Some(name)).is_ok_and(|v| v.kind.is_none()))
+        })
+}
+
 /// Per-user folder takeover registered by this exact executable.
 /// Win+E is a separate capability and is deliberately not part of this gate.
 pub fn owns_folder_integration(exe:&Path)->bool{
@@ -179,7 +192,7 @@ pub fn folder_dde_owned(exe:&Path)->bool{
 pub fn folder_integration_needs_attention(exe:&Path)->bool{
     current()==Integration::Default
         &&registered_command().is_some_and(|command|command_points_to(&command,exe))
-        &&!owns_folder_integration(exe)
+        &&(!owns_folder_integration(exe) || !recycle_bin_enabled(exe))
 }
 
 fn remove_created_key(key: &str) {
@@ -239,7 +252,9 @@ pub fn upgrade_default(exe:&Path,backup_path:&Path)->io::Result<bool> {
     let mut protected=changed_groups(&backup)?;
     // A previously unrecorded DDE conversation can belong to another handler.
     // Automatic upgrades add absent entries, but do not claim an existing one.
-    for value in planned_values(Integration::Default,exe).into_iter().filter(|value|dde_key(&value.key)){
+    for value in planned_values(Integration::Default,exe).into_iter().filter(|value|
+        dde_key(&value.key) || value_group(value) == BIN_OPEN
+        || value_group(value) == format!(r"{CLASSES}\{RECYCLE_CLASS}\shell\{VERB}")) {
         if !backup.values.iter().any(|saved|same_value_id(saved,&value))
             &&read_checked(&value.key,value.name.as_deref())?.kind.is_some(){
             protected.insert(value_group(&value));
@@ -302,6 +317,12 @@ fn plan(level: Integration, exe: &Path) -> (Vec<(String, Option<&'static str>, S
         }
     }
     if level == Integration::Default {
+        // A desktop double-click may invoke "open" explicitly instead of
+        // resolving the user's selected default verb. Keep Empty and Properties intact.
+        let bin_command = format!(r"{BIN_OPEN}\command");
+        values.push((bin_command.clone(), None, format!("\"{exe}\" shell:RecycleBinFolder")));
+        values.push((bin_command.clone(), Some("DelegateExecute"), String::new()));
+        verb_keys.extend([BIN_OPEN.into(), bin_command]);
         for class in DEFAULT_CLASSES { values.push((format!(r"{CLASSES}\{class}\shell"), None, VERB.to_string())); }
         values.push((WIN_E_COMMAND.into(),None,win_e_command(Path::new(&exe))));
         values.push((WIN_E_COMMAND.into(),Some("DelegateExecute"),String::new()));
@@ -326,6 +347,11 @@ fn planned_values(level:Integration,exe:&Path)->Vec<SavedValue>{
     if level!=Integration::Off{for class in VERB_CLASSES{for name in VERB_OVERRIDES{
         values.push(SavedValue{key:format!(r"{CLASSES}\{class}\shell\{VERB}"),name:Some(name.into()),kind:None,data:None});
     }}}
+    if level == Integration::Default {
+        for name in VERB_OVERRIDES {
+            values.push(SavedValue { key: BIN_OPEN.into(), name: Some(name.into()), kind: None, data: None });
+        }
+    }
     if level==Integration::Default{for class in BUILTIN_CLASSES{for verb in BUILTIN_VERBS{for name in VERB_OVERRIDES{
         values.push(SavedValue{key:format!(r"{CLASSES}\{class}\shell\{verb}"),name:Some(name.into()),kind:None,data:None});
     }}}}
@@ -422,7 +448,8 @@ pub fn registered_command() -> Option<String> { read_string(&format!(r"{CLASSES}
 
 fn command_points_to(command: &str, exe: &Path) -> bool {
     let Some((path, arguments)) = command.trim().strip_prefix('"').and_then(|text| text.split_once('"')) else { return false };
-    (arguments.trim_start().starts_with("--shell-open ")||arguments.trim()=="--this-pc")
+    (arguments.trim_start().starts_with("--shell-open ")||arguments.trim()=="--this-pc"
+        || arguments.trim().eq_ignore_ascii_case("shell:RecycleBinFolder"))
         && path.replace('/', "\\").eq_ignore_ascii_case(&exe.to_string_lossy().replace('/', "\\"))
 }
 
@@ -454,20 +481,75 @@ pub fn restore_owned(exe: &Path, backup_path: &Path) -> io::Result<bool> {
 
 /// Switches to `level`, keeping a backup of everything it changes in `backup_path`.
 pub fn apply(level: Integration, exe: &Path, backup_path: &Path) -> io::Result<()> {
-    apply_impl(level,exe,backup_path,false)
+    apply_impl(level,exe,backup_path)
 }
 
 /// The settings command has explicitly confirmed replacing the current folder handler.
 pub fn apply_confirmed_default(exe:&Path,backup_path:&Path)->io::Result<()>{
-    apply_impl(Integration::Default,exe,backup_path,true)
+    // Reapply atomically over the current handlers. Restoring then taking
+    // a second backup can record our own stale verb as the user's default
+    // when only a sibling value (e.g. DelegateExecute) was changed.
+    let previous = match std::fs::read(backup_path) {
+        Ok(bytes) => {
+            let mut old: Backup = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            validate_backup(&old, exe)?;
+            migrate_backup(&mut old, exe);
+            Some(old)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let applied = planned_values(Integration::Default, exe);
+    let before: Vec<_> = applied.iter().map(|item| read_checked(&item.key, item.name.as_deref()))
+        .collect::<io::Result<_>>()?;
+    let keys = plan(Integration::Default, exe).1;
+    let created: Vec<_> = keys.into_iter().filter(|key| !key_exists(key)).collect();
+    let mut next = Backup { version: 2, values: before.clone(), created_keys: created.clone(), applied };
+    if let Some(old) = &previous {
+        for original in &mut next.values {
+            // Preserve a later manager's actual changes, including binary
+            // values. Unchanged values keep their first restoration record.
+            if old.applied.contains(original) {
+                if let Some(saved) = old.values.iter().find(|v| same_value_id(v, original)) {
+                    *original = saved.clone();
+                }
+            }
+        }
+        for key in &old.created_keys {
+            if !next.created_keys.contains(key) { next.created_keys.push(key.clone()); }
+        }
+    } else {
+        // A moved profile can have no backup even though this copy owns
+        // the full default registration. Do not back up our own commands.
+        let missing = Backup { version: 2, values: vec![], created_keys: vec![], applied: next.applied.clone() };
+        let owned = owned_groups(&missing, Some(exe))?;
+        for (value, expected) in next.values.iter_mut().zip(&next.applied) {
+            if value == expected && owned.contains(&value_group(value)) {
+                value.kind = None;
+                value.data = None;
+            }
+        }
+    }
+    validate_backup(&next, exe)?;
+    save_backup(backup_path, &next)?;
+    if let Err(error) = write_plan(&next.applied, &before) {
+        rollback_values(&next.applied, &before)?;
+        for key in created.iter().rev() { remove_created_key(key); }
+        if let Some(old) = &previous { save_backup(backup_path, old)?; }
+        else { std::fs::remove_file(backup_path)?; }
+        notify();
+        return Err(error);
+    }
+    notify();
+    Ok(())
 }
 
-fn apply_impl(level:Integration,exe:&Path,backup_path:&Path,confirmed:bool)->io::Result<()> {
+fn apply_impl(level:Integration,exe:&Path,backup_path:&Path)->io::Result<()> {
     if backup_path.try_exists()? {
         let mut backup:Backup=serde_json::from_slice(&std::fs::read(backup_path)?).map_err(io::Error::other)?;
         validate_backup(&backup,exe)?;
         migrate_backup(&mut backup,exe);
-        if !confirmed && level!=Integration::Off&&!changed_groups(&backup)?.is_empty(){
+        if level!=Integration::Off&&!changed_groups(&backup)?.is_empty(){
             return Err(io::Error::other("系统集成已被其他程序或用户更改，已保留后续设置；请先恢复本应用的接管后重新选择"));
         }
         replay_owned(&backup,None)?;std::fs::remove_file(backup_path)?;
@@ -495,7 +577,7 @@ fn saved_string(value:&SavedValue)->Option<String>{
     let bytes=value.data.as_ref()?;let units:Vec<_>=bytes.chunks_exact(2).map(|pair|u16::from_le_bytes([pair[0],pair[1]])).take_while(|unit|*unit!=0).collect();
     Some(String::from_utf16_lossy(&units))
 }
-fn replay_owned(backup:&Backup,exe:Option<&Path>)->io::Result<bool>{
+fn owned_groups(backup:&Backup,exe:Option<&Path>)->io::Result<std::collections::HashSet<String>>{
     let mut owned=std::collections::HashSet::new();
     for expected in backup.applied.iter().filter(|value|value.name.is_none()&&value.key.ends_with(r"\command")){
         if exe.is_some_and(|exe|!saved_string(expected).is_some_and(|command|command_points_to(&command,exe)||command.eq_ignore_ascii_case(&win_e_command(exe)))){continue;}
@@ -514,6 +596,10 @@ fn replay_owned(backup:&Backup,exe:Option<&Path>)->io::Result<bool>{
         if !dde_unchanged{continue;}
         owned.insert(group);
     }
+    Ok(owned)
+}
+fn replay_owned(backup:&Backup,exe:Option<&Path>)->io::Result<bool>{
+    let owned = owned_groups(backup, exe)?;
     let mut changed=false;
     for original in backup.values.iter().rev(){
         let Some(expected)=backup.applied.iter().find(|value|same_value_id(value,original))else{continue;};
@@ -587,12 +673,13 @@ mod tests {
             write_string(WIN_E_COMMAND,Some("DelegateExecute"),"{11dbb47c-a525-400b-9e80-a54615a090c0}")?;
             let old_command=read_checked(WIN_E_COMMAND,None)?;let old_delegate=read_checked(WIN_E_COMMAND,Some("DelegateExecute"))?;
             apply(Integration::Default,exe,&backup_file)?;
-            assert!(win_e_enabled(exe));assert!(this_pc_enabled(exe));assert_eq!(current(),Integration::Default);
+            assert!(win_e_enabled(exe));assert!(this_pc_enabled(exe));assert!(recycle_bin_enabled(exe));assert_eq!(current(),Integration::Default);
             assert!(restore_owned(exe,&backup_file)?);
             assert_eq!(read_checked(WIN_E_COMMAND,None)?,old_command);
             assert_eq!(read_checked(WIN_E_COMMAND,Some("DelegateExecute"))?,old_delegate);
             assert_eq!(read_string(r"Software\Classes\Directory\shell",None).as_deref(),Some("previous-manager"));
             assert!(!key_exists(THIS_PC_ROOT),"empty This PC override must be removed on restore");
+            assert!(!key_exists(&format!(r"{CLASSES}\{RECYCLE_CLASS}")), "Recycle Bin override left after uninstall");
             restore(&backup_file)?;
             delete_tree(WIN_E_ROOT);
             let (mut legacy_values,mut legacy_keys)=plan(Integration::Default,exe);
@@ -772,7 +859,7 @@ mod tests {
             std::fs::create_dir_all(old_exe.parent().unwrap())?;std::fs::write(&old_exe,b"owned fixture; never executed")?;
             let old_values:Vec<_>=plan(Integration::Default,&old_exe).0.into_iter().filter(|(key,name,_)|
                 !builtin_key(key)&&!dde_key(key)&&!key.starts_with(WIN_E_ROOT)&&!key.starts_with(THIS_PC_ROOT)
-                    &&*name!=Some("DelegateExecute")).collect();
+                    &&!key.contains(RECYCLE_CLASS)&&*name!=Some("DelegateExecute")).collect();
             assert_eq!(old_values.len(),11);
             let mut old_backup=Backup{version:1,..Default::default()};
             for (key,name,_) in &old_values{old_backup.values.push(read_checked(key,*name)?);}
@@ -807,6 +894,27 @@ mod tests {
             for value in &old_backup.values{assert_eq!(read_checked(&value.key,value.name.as_deref())?,*value);}
             for value in &original{assert_eq!(read_checked(&value.key,value.name.as_deref())?,*value);}
 
+            apply(Integration::Default,exe,&backup_path)?;
+            // #42: a stale sibling previously caused a complete reapply to
+            // fail or to preserve ZSDesk's own handler as the restore target.
+            assert!(recycle_bin_enabled(exe));
+            let bin_cmd = format!(r"{BIN_OPEN}\command");
+            let private = format!(r"{CLASSES}\Directory\shell\{VERB}\command");
+            write_string(&private, Some("DelegateExecute"), "later-provider")?;
+            write_string(&bin_cmd, None, r#""C:\Other\Manager.exe" /bin"#)?;
+            assert!(!recycle_bin_enabled(exe));
+            assert!(apply(Integration::Default,exe,&backup_path).is_err());
+            assert!(!upgrade_default(exe, &backup_path)?);
+            assert_eq!(read_string(&bin_cmd, None).as_deref(), Some(r#""C:\Other\Manager.exe" /bin"#));
+            apply_confirmed_default(exe,&backup_path)?;
+            apply_confirmed_default(exe,&backup_path)?;
+            assert!(owns_folder_integration(exe) && recycle_bin_enabled(exe));
+            assert!(restore_owned(exe, &backup_path)?);
+            assert_eq!(read_string(&private, Some("DelegateExecute")).as_deref(), Some("later-provider"));
+            assert_eq!(read_string(&bin_cmd, None).as_deref(), Some(r#""C:\Other\Manager.exe" /bin"#));
+            assert_ne!(current(), Integration::Default);
+            assert!(!read_string(&private,None).is_some_and(|v|command_points_to(&v,exe)));
+            restore(&backup_path)?;
             apply(Integration::Default,exe,&backup_path)?;
             let changed_command=r"Software\Classes\Directory\shell\open\command";
             let changed_root=r"Software\Classes\Directory\shell\open";

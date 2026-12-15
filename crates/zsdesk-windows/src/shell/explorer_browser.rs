@@ -328,6 +328,13 @@ impl ExplorerBrowserHost {
         if result.is_err(){self.navigation_pending.set(false);}result
     }
 
+    /// A transient COM failure is not evidence that a folder is empty.
+    pub fn settled_item_count(&self) -> Option<usize> {
+        if self.navigation_pending.get() || self.destroyed.get() { return None; }
+        let folder: IFolderView2 = unsafe { self.current_view() }.ok()?.cast().ok()?;
+        materialized_item_count(&folder).ok().map(|count| count as usize)
+    }
+
     /// True after this browser has hosted a streamed ResultsFolder. Windows
     /// does not reliably allow a second FillFromObject after leaving that view;
     /// recreate the host when entering global results from a normal folder.
@@ -939,6 +946,12 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
         Ok(())
     }
     fn IncludeObject(&self,view:Ref<IShellView>,child:*const windows::Win32::UI::Shell::Common::ITEMIDLIST)->Result<()>{
+        // An impossible picker mask lets the isolated palette test exercise the
+        // real Recycle Bin renderer without resolving or showing any user items.
+        #[cfg(any(test, feature = "native-test-fixtures"))]
+        if self.picker.borrow().as_ref().is_some_and(|(pattern, ..)| pattern == "\0") {
+            return Err(Error::from_hresult(S_FALSE));
+        }
         // Windows 11 keeps user folders in Quick access. Windows 10 enumerates
         // them in the native Folders group above Devices and drives.
         if child.is_null(){return Ok(());}

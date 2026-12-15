@@ -4,13 +4,13 @@ Windows 多标签文件管理器与桌面格子。可以在一个窗口里浏览
 
 [下载安装](https://github.com/qiu7824/zsdesk/releases/latest) · [使用说明](docs/user-guide.md) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/qiu7824/zsdesk/issues)
 
-适用于 Windows 10 1809（17763）及以上的 64 位 Windows。当前版本为 **0.4.8**，支持简体中文和英文界面。
+适用于 Windows 10 1809（17763）及以上的 64 位 Windows。当前版本为 **0.4.9**，支持简体中文和英文界面。
 
 English UI is available. Non-Chinese Windows systems use English by default. Choose **≡ → Language → English** to change the application language immediately. Each package includes `README.en.txt`.
 
 ## 安装和升级
 
-新用户可下载[全量版安装包](https://github.com/qiu7824/zsdesk/releases/download/v0.4.8/ZSDesk-0.4.8-full-x64-setup.exe)，在首页勾选需要的组件。只使用文件管理、搜索和预览时，取消勾选网络和桌面即可。主题可以单独启用。桌面整理用户可以选择“仅使用桌面格子”。
+新用户可下载[全量版安装包](https://github.com/qiu7824/zsdesk/releases/download/v0.4.9/ZSDesk-0.4.9-full-x64-setup.exe)，在首页勾选需要的组件。只使用文件管理、搜索和预览时，取消勾选网络和桌面即可。主题可以单独启用。桌面整理用户可以选择“仅使用桌面格子”。
 
 安装包共用程序文件，勾选项决定启用的功能，安装体积相同。升级请沿用原安装通道。便携版覆盖更新时保留 `data`、`portable.flag` 和 `zsdesk-modules.ini`。
 
@@ -44,7 +44,8 @@ English UI is available. Non-Chinese Windows systems use English by default. Cho
 | 新建、关闭、恢复标签 | Ctrl+T / Ctrl+W / Ctrl+Shift+T |
 | 标签栏 | 默认右键标签打开菜单；可在“≡ → 标签页”开启右键直接关闭，Shift+右键仍可打开菜单 |
 | 在新标签打开文件夹 | 鼠标中键点击文件夹 |
-| 默认在新标签中打开文件夹 | ≡ → 标签页 → 默认在新标签页中打开（默认关闭） |
+| 按来源在新标签中打开文件夹 | ≡ → 标签页 → 默认在新标签页中打开，可单独勾选收藏栏、导航窗格等来源 |
+| 调整左侧导航树 | ≡ → 布局 → 导航窗格选项 → 项目间距、导航树样式 |
 | 定位搜索结果 | 右键单个结果 → 打开所在文件夹 |
 | 拖出路径 | 按住地址栏的目录名或文件夹图标拖动 |
 | 切换文件大小单位 | 查看 → 文件大小单位 → 自动、MB 或 GB |

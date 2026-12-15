@@ -43,3 +43,100 @@ pub(super) fn handle(edit: HWND, message: u32, key: WPARAM) -> bool {
     }
     true
 }
+
+
+// A single-line EDIT can draw the selection with zero alpha inside an
+// extended DWM frame. Composite its native raster as an opaque field.
+// Preserve the control's scroll offset, selection, caret, IME and hit tests.
+pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> bool {
+    use windows::Win32::{Foundation::SIZE, Graphics::Gdi::{
+        ExtTextOutW, FillRect, GetTextExtentPoint32W, GdiFlush, SelectObject, ETO_CLIPPED, ETO_OPAQUE, HGDIOBJ,
+    }};
+    if unsafe { GetFocus() } != edit || edit_composing(edit) || theme::high_contrast() { return false; }
+    let Some(colors) = edit_colors(owner) else { return false; };
+    let mut first = 0u32;
+    let mut last = 0u32;
+    unsafe {
+        SendMessageW(edit, EM_GETSEL, Some(WPARAM(&mut first as *mut _ as usize)),
+            Some(LPARAM(&mut last as *mut _ as isize)));
+    }
+    if first >= last { return false; }
+    let mut bounds = RECT::default();
+    if unsafe { GetClientRect(edit, &mut bounds) }.is_err() || bounds.right <= 0 || bounds.bottom <= 0
+        || bounds.right > 32768 || bounds.bottom > 512 { return false; }
+    let Some(buffer) = Surface::new(bounds.right, bounds.bottom) else { return false; };
+    let dc = buffer.dc;
+    unsafe {
+        FillRect(dc, &bounds, HBRUSH(colors.focused as *mut _));
+        DefSubclassProc(edit, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize));
+    }
+    let length = unsafe { GetWindowTextLengthW(edit) };
+    if (1..=32767).contains(&length) && last <= length as u32 {
+        let mut text = vec![0u16; length as usize + 1];
+        let copied = unsafe { GetWindowTextW(edit, &mut text) };
+        let pos = |i: u32| unsafe { SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(i as usize)), None) }.0;
+        let point = pos(first);
+        if copied == length && point != -1 {
+            let part = &text[first as usize..last as usize];
+            let font = unsafe { SendMessageW(edit, WM_GETFONT, None, None) }.0;
+            let previous = unsafe { SelectObject(dc, HGDIOBJ(font as *mut _)) };
+            let mut size = SIZE::default();
+            if unsafe { GetTextExtentPoint32W(dc, part, &mut size) }.as_bool() {
+                let left = point as i16 as i32;
+                let top = (point >> 16) as i16 as i32;
+                let end = if last == length as u32 { -1 } else { pos(last) };
+                let right = if end == -1 { left + size.cx } else { end as i16 as i32 };
+                let mut clip = RECT::default();
+                unsafe { SendMessageW(edit, EM_GETRECT, None, Some(LPARAM(&mut clip as *mut _ as isize))); }
+                clip.left = clip.left.max(left);
+                clip.right = clip.right.min(right);
+                clip.top = clip.top.max(top);
+                clip.bottom = bounds.bottom.min(top + size.cy);
+                if clip.left < clip.right && clip.top < clip.bottom {
+                    let (background, foreground) = selection_colors(colors.focus_background);
+                    unsafe {
+                        SetTextColor(dc, COLORREF(foreground));
+                        SetBkColor(dc, COLORREF(background));
+                        let _ = ExtTextOutW(dc, left, top, ETO_CLIPPED | ETO_OPAQUE, Some(&clip),
+                            PCWSTR(part.as_ptr()), part.len() as u32, None);
+                    }
+                }
+            }
+            unsafe { SelectObject(dc, previous); }
+        }
+    }
+    let _ = unsafe { GdiFlush() };
+    let pixels = unsafe { std::slice::from_raw_parts_mut(buffer.bits, buffer.pixel_bytes() as usize) };
+    for p in pixels.chunks_exact_mut(4) { p[3] = 255; }
+    let mut ps = PAINTSTRUCT::default();
+    let dest = if msg == WM_PAINT { unsafe { BeginPaint(edit, &mut ps) } } else { HDC(wp.0 as *mut _) };
+    let copied = unsafe { BitBlt(dest, 0, 0, bounds.right, bounds.bottom, Some(dc), 0, 0, SRCCOPY) }.is_ok();
+    if msg == WM_PAINT { let _ = unsafe { EndPaint(edit, &ps) }; }
+    copied
+}
+
+fn selection_colors(background: u32) -> (u32, u32) {
+    let [r,g,b,_] = background.to_le_bytes();
+    if u32::from(r)*299 + u32::from(g)*587 + u32::from(b)*114 >= 128_000 {
+        (0x9e5a00, 0xffffff) // #005a9e on a light field
+    } else {
+        (0xffcf91, 0x1c1710)
+    }
+}
+
+#[test]
+fn address_selection_colors_have_strong_contrast_for_both_palettes() {
+    fn luminance(color: u32) -> f64 {
+        let [r, g, b, _] = color.to_le_bytes();
+        let linear = |v: u8| {
+            let v = f64::from(v)/255.;
+            if v <= 0.04045 { v/12.92 } else { ((v+0.055)/1.055).powf(2.4) }
+        };
+        0.2126*linear(r) + 0.7152*linear(g) + 0.0722*linear(b)
+    }
+    for field in [0xffffff, 0xfafafa, 0x202020, 0x191919] {
+        let (a,b) = selection_colors(field);
+        let (a,b) = (luminance(a),luminance(b));
+        assert!((a.max(b)+0.05)/(a.min(b)+0.05) > 6.);
+    }
+}

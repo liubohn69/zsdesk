@@ -3,16 +3,16 @@ use std::{cell::Cell,rc::Rc};
 use windows::{core::BOOL,Win32::{Foundation::{HWND,LPARAM,LRESULT,WPARAM,COLORREF,RECT,POINT},
     Graphics::Gdi::{CreateSolidBrush,DeleteObject,FillRect,HBRUSH,HDC,GetSysColorBrush,GetSysColor,COLOR_WINDOW,
         SaveDC,RestoreDC,ExcludeClipRect,MapWindowPoints,COLOR_WINDOWTEXT},
-    UI::{Controls::{LVM_SETBKCOLOR,LVM_SETTEXTBKCOLOR,LVM_SETTEXTCOLOR,LVM_SETEXTENDEDLISTVIEWSTYLE,LVS_EX_DOUBLEBUFFER},
+    UI::{Controls::{LVM_GETSELECTEDCOLUMN,LVM_SETSELECTEDCOLUMN,LVM_SETBKCOLOR,LVM_SETTEXTBKCOLOR,LVM_SETTEXTCOLOR,LVM_SETEXTENDEDLISTVIEWSTYLE,LVS_EX_DOUBLEBUFFER},
         Shell::{IShellView,SetWindowSubclass,GetWindowSubclass,RemoveWindowSubclass,DefSubclassProc},
         WindowsAndMessaging::{EnumChildWindows,GetClassNameW,GetClientRect,GetWindowRect,GetWindow,GetWindowLongPtrW,
-            SendMessageW,GWL_STYLE,GW_CHILD,GW_HWNDNEXT,WS_VISIBLE,WM_ERASEBKGND,WM_NCDESTROY,WM_PARENTNOTIFY,WM_CREATE,WM_THEMECHANGED}}}};
+            SendMessageW,GWL_STYLE,GW_CHILD,GW_HWNDNEXT,WS_VISIBLE,WM_ERASEBKGND,WM_NCDESTROY,WM_PARENTNOTIFY,WM_CREATE,WM_NOTIFY,WM_PAINT,WM_PRINT,WM_PRINTCLIENT,WM_SETTINGCHANGE,WM_THEMECHANGED}}}};
 
 const SUBCLASS:usize=0x5a534247;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Colors{pub background:u32,pub high_contrast:bool,pub dark:bool}
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum PaintOwner{Container,Native,ListView,Header}
+enum PaintOwner{Container,DefView,Native,ListView,Header}
 #[derive(Clone)]
 pub(super) struct ThemePermit{pending:Rc<Cell<bool>>,generation:Rc<Cell<u64>>,expected:u64}
 impl ThemePermit{
@@ -25,7 +25,8 @@ impl Drop for State{fn drop(&mut self){if !self.brush.0.is_null(){let _=unsafe{D
 fn paint_owner(hwnd:HWND)->Option<PaintOwner>{
     let mut name=[0u16;96];let count=unsafe{GetClassNameW(hwnd,&mut name)}.max(0)as usize;
     match String::from_utf16_lossy(&name[..count]).as_str(){
-        "SHELLDLL_DefView"|"ExplorerBrowserControl"=>Some(PaintOwner::Container),
+        "SHELLDLL_DefView"=>Some(PaintOwner::DefView),
+        "ExplorerBrowserControl"=>Some(PaintOwner::Container),
         "DirectUIHWND"=>Some(PaintOwner::Native),
         "SysListView32"=>Some(PaintOwner::ListView),
         "SysHeader32"=>Some(PaintOwner::Header),
@@ -42,6 +43,9 @@ fn prepare_list_view(hwnd:HWND,colors:Colors){
         SendMessageW(hwnd,LVM_SETTEXTBKCOLOR,None,Some(LPARAM(color as isize)));
         let text=if colors.high_contrast{GetSysColor(COLOR_WINDOWTEXT)}else if colors.dark{0xffffff}else{0};
         SendMessageW(hwnd,LVM_SETTEXTCOLOR,None,Some(LPARAM(text as isize)));
+        if colors.dark && !colors.high_contrast {
+            SendMessageW(hwnd, LVM_SETSELECTEDCOLUMN, Some(WPARAM(usize::MAX)), None);
+        }
     }
 }
 fn install_one_phase(hwnd:HWND,colors:Rc<Cell<Colors>>,owner:PaintOwner,apply_theme:bool,permit:Option<ThemePermit>){
@@ -59,11 +63,29 @@ fn install_one_phase(hwnd:HWND,colors:Rc<Cell<Colors>>,owner:PaintOwner,apply_th
     // DefView/DirectUI own their ItemsView theme, inherited from the browser
     // container before navigation. Do not replace it after the view is ready.
     if changed{
-        if matches!(owner,PaintOwner::ListView|PaintOwner::Header){crate::theme::theme_control(hwnd,palette.dark);}
+        if matches!(owner,PaintOwner::ListView|PaintOwner::Header){
+            if palette.dark && !palette.high_contrast {
+                // ItemsView supplies both dark column headers and readable
+                // active/inactive selections for the classic Shell list.
+                crate::theme::allow_dark_for_window(hwnd, true);
+                let _ = unsafe { windows::Win32::UI::Controls::SetWindowTheme(
+                    hwnd, windows::core::w!("DarkMode_ItemsView"), windows::core::PCWSTR::null()
+                ) };
+            } else {
+                crate::theme::theme_control(hwnd,palette.dark);
+            }
+        }
         else{
             crate::theme::allow_dark_for_window(hwnd,palette.dark);
             if permitted(apply_theme,permit.as_ref()){
                 unsafe{SendMessageW(hwnd,WM_THEMECHANGED,None,None);}
+                // DefView caches the ItemsView colors across browser instances.
+                // Refresh its color set once per ready view/scheme, without
+                // replacing the renderer's theme class or broadcasting globally.
+                if owner==PaintOwner::DefView && !palette.high_contrast && permitted(apply_theme,permit.as_ref()) {
+                    let area = windows::core::w!("ImmersiveColorSet");
+                    unsafe { SendMessageW(hwnd, WM_SETTINGCHANGE, None, Some(LPARAM(area.0 as isize))); }
+                }
                 if permitted(apply_theme,permit.as_ref()){let _=unsafe{windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd),None,false)};}
             }
         }
@@ -130,12 +152,49 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usi
         unsafe{drop(Box::from_raw(data as*mut State));}
         return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
     }
+    if matches!(msg, WM_PAINT | WM_PRINT | WM_PRINTCLIENT | WM_NOTIFY) {
+        let dark_list = {
+            let state = unsafe { &*(data as *const State) };
+            let colors = state.colors.get();
+            state.owner == PaintOwner::ListView && colors.dark && !colors.high_contrast
+                && permitted(state.apply_theme, state.permit.as_ref())
+        };
+        if msg == WM_NOTIFY {
+            use windows::Win32::UI::Controls::{NMHDR, NM_CUSTOMDRAW, LVM_GETHEADER, NMCUSTOMDRAW,
+                CDDS_PREPAINT, CDDS_ITEMPREPAINT, CDRF_NOTIFYITEMDRAW, CDRF_NEWFONT};
+            if dark_list && lp.0 != 0 {
+                let header = unsafe { &*(lp.0 as *const NMHDR) };
+                if header.code == NM_CUSTOMDRAW && !header.hwndFrom.is_invalid()
+                    && header.hwndFrom.0 as isize == unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None) }.0
+                {
+                    // The header theme paints a dark background but can still
+                    // use the system's light-mode (black) label color.
+                    let draw = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
+                    match draw.dwDrawStage {
+                        CDDS_PREPAINT => return LRESULT(CDRF_NOTIFYITEMDRAW as isize),
+                        CDDS_ITEMPREPAINT => {
+                            unsafe { windows::Win32::Graphics::Gdi::SetTextColor(draw.hdc, COLORREF(0xf0f0f0)); }
+                            return LRESULT(CDRF_NEWFONT as isize);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+        }
+        // Shell can restore a light sorted-column tint internally after a sort,
+        // bypassing LVM_SETSELECTEDCOLUMN. Clear only the visual tint. The
+        // IFolderView sort keys, header arrow and selected rows remain native.
+        if dark_list && unsafe { SendMessageW(hwnd, LVM_GETSELECTEDCOLUMN, None, None) }.0 as i32 >= 0 {
+            unsafe { SendMessageW(hwnd, LVM_SETSELECTEDCOLUMN, Some(WPARAM(usize::MAX)), None); }
+        }
+    }
     if msg==WM_ERASEBKGND && wp.0!=0{
         let state=unsafe{&mut*(data as*mut State)};let colors=state.colors.get();
         // DirectUI and ListView own both row painting and scroll buffering.
         // Filling their client DC here creates a visible blank intermediate
         // frame before their WM_PAINT, defeating that native buffering.
-        if state.owner!=PaintOwner::Container{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
+        if !matches!(state.owner,PaintOwner::Container|PaintOwner::DefView){return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
         let brush=if colors.high_contrast{unsafe{GetSysColorBrush(COLOR_WINDOW)}}else{
             if state.last!=Some(colors.background){
                 let next=unsafe{CreateSolidBrush(COLORREF(colors.background))};

@@ -89,6 +89,8 @@ windows = { version = "0.62.2", features = [
 pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 
 [dev-dependencies]
+# Tests link zsdesk-windows as a dependency, without cfg(test) in that crate.
+zsdesk-windows = { path = "../zsdesk-windows", features = ["native-test-fixtures"] }
 pinyin = { version = "=0.11.0", default-features = false, features = ["plain"] }
 
 [target.'cfg(windows)'.build-dependencies]

@@ -153,3 +153,100 @@ fn native_full_window_shell_reveal_selects_real_items()->Result<()>{
     fs::write(output.join("full-view-shell-reveal.current.json"),serde_json::to_vec_pretty(&report)?)?;
     println!("{report}");result?;ensure!(closed&&isolated,"full-reveal desktop cleanup/isolation failed");Ok(())
 }
+
+
+#[test]
+#[ignore = "Private desktop, real Shell view, fixture-only WM_COPYDATA requests"]
+fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<()> {
+    use crate::reveal::{encode, COPYDATA_TAG, VERIFY_TAG};
+    let output = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output")?);
+    ensure!(output.is_absolute(), "absolute output required");
+    let name = wide(&format!("ZSDesk.RevealBurst.{}", std::process::id()));
+    let desktop = unsafe { CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x000f00ff, std::ptr::null()) };
+    ensure!(!desktop.is_null(), "create private desktop");
+    let raw = desktop as usize;
+    let result = thread::spawn(move || -> Result<()> {
+        ensure!(unsafe { SetThreadDesktop(raw as *mut _) } != 0, "attach private desktop");
+        unsafe { OleInitialize(None) }?;
+        let _apartment = Apartment;
+        let root = output.join(format!("burst-{}", std::process::id()));
+        let initial = root.join("initial");
+        let folder = root.join("中文 fixture");
+        fs::create_dir_all(&initial)?;
+        fs::create_dir_all(&folder)?;
+        let file = folder.join("定位, 1.txt");
+        let other = folder.join("定位, 2.txt");
+        for path in [&file, &other] { fs::write(path, b"owned reveal fixture")?; }
+        let mut session = ExplorerSession::default();
+        session.tabs = vec![ExplorerTab::new(1, ShellLocation::Path(initial.clone()))];
+        session.active_tab = 0;
+        session.next_id = 2;
+        session.ui.show_tree = false;
+        unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
+        }) }.ok()?;
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+        let class = windows::core::w!("ZSDesk.Native.RevealBurstFixture");
+        unsafe { RegisterClassW(&WNDCLASSW { hInstance: instance, lpfnWndProc: Some(window_proc),
+            lpszClassName: class, ..Default::default() }); }
+        let slot = Box::new(RefCell::new(Some(WindowState::new(session, root.join("profile/explorer-session.json"), None, false))));
+        let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, class, None, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            80, 80, 1040, 700, None, None, Some(instance), Some((&*slot as *const Slot).cast())) }?;
+        let runner = Runner { hwnd, slot };
+        unsafe {
+            runner.slot.borrow_mut().as_mut().unwrap().create(hwnd)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let send = |tag: usize, data: &[u8]| {
+            let packet = COPYDATASTRUCT { dwData: tag, cbData: data.len() as u32, lpData: data.as_ptr().cast_mut().cast() };
+            unsafe { SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&packet as *const _ as isize))) }.0 == 1
+        };
+        let start = encode(&initial, &[]).unwrap();
+        let open = encode(&folder, &[]).unwrap();
+        let select = encode(&folder, std::slice::from_ref(&file)).unwrap();
+        let different = encode(&folder, std::slice::from_ref(&other)).unwrap();
+        wait_for("initial folder", || send(VERIFY_TAG, &start))?;
+        {
+            let held = runner.slot.borrow_mut();
+            let packet = COPYDATASTRUCT { dwData: COPYDATA_TAG, cbData: open.len() as u32, lpData: open.as_ptr().cast_mut().cast() };
+            let busy = unsafe { SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&packet as *const _ as isize))) };
+            ensure!(busy.0 == crate::instance::OPEN_BUSY as isize && held.as_ref().unwrap().open_inbox.is_empty(),
+                "reentrant request must report busy without queueing");
+        }
+        let began = Instant::now();
+        for _ in 0..48 { ensure!(send(COPYDATA_TAG, &open), "burst refused"); }
+        ensure!(runner.slot.borrow().as_ref().unwrap().open_inbox.len()==1, "duplicate queued opens");
+        ensure!(!send(VERIFY_TAG, &open), "confirmed before navigation");
+        wait_for("destination folder", || send(VERIFY_TAG, &open))?;
+        let folder_ms = began.elapsed().as_millis();
+        ensure!(!send(VERIFY_TAG, &select), "folder alone verified an absent selection");
+        let cmd = serde_json::to_vec(&(Some(ShellLocation::Path(folder.clone())), Some("定位, 1.txt")))?;
+        let began = Instant::now();
+        for _ in 0..24 {
+            ensure!(send(COPYDATA_TAG, &select), "selection refused");
+            ensure!(send(crate::instance::OPEN_MAGIC, &cmd), "command line reveal refused");
+        }
+        ensure!(runner.slot.borrow().as_ref().unwrap().open_inbox.len()==1, "duplicate selection requests");
+        wait_for("selection did not arrive", || send(VERIFY_TAG, &select))?;
+        let select_ms = began.elapsed().as_millis();
+        ensure!(!send(VERIFY_TAG, &different), "confirmed the wrong item");
+        ensure!(send(COPYDATA_TAG, &different), "different selection refused");
+        wait_for("second selection", || send(VERIFY_TAG, &different))?;
+        ensure!(!send(VERIFY_TAG, &select), "stale selection confirmed");
+        ensure!(send(COPYDATA_TAG, &start), "switching back refused");
+        wait_for("initial folder again", || send(VERIFY_TAG, &start))?;
+        let slot = runner.slot.borrow();
+        let state = slot.as_ref().unwrap();
+        ensure!(state.session.tabs.len()==2 && state.open_requests.is_empty() && state.open_inbox.is_empty(),
+            "extra tabs or work remained");
+        println!("96 repeated opens, one new tab, folder={folder_ms}ms, exact selection={select_ms}ms");
+        Ok(())
+    }).join().map_err(|_| anyhow::anyhow!("burst fixture panicked")).and_then(|value| value);
+    let until = Instant::now() + Duration::from_secs(3);
+    while unsafe { CloseDesktop(desktop) } == 0 {
+        ensure!(Instant::now() < until, "release private desktop");
+        thread::sleep(Duration::from_millis(20));
+    }
+    result
+}

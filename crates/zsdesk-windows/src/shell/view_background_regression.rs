@@ -83,13 +83,23 @@ fn capture_renderer(view:HWND)->anyhow::Result<(usize,Vec<u8>)>{
         let sample=unsafe{std::slice::from_raw_parts(surface.bits,bytes)};capture_methods.push(serde_json::json!({"method":method,"center_rgb":background_rgb(sample,rect.right as usize)}));
     }
     println!("{}",serde_json::json!({"phase":"renderer-capture-methods","class":kind,"size":[rect.right,rect.bottom],"samples":capture_methods}));
-    for _ in 0..8{
+    // DefView can suspend painting while it sorts or repopulates a
+    // classic list. A blank DIB is not a frame. Wait for paint to resume.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
         unsafe{std::ptr::write_bytes(surface.bits,0x7d,bytes);}
         if kind=="SysListView32"{
             unsafe{SendMessageW(window,WM_PRINT,Some(WPARAM(surface.dc.0 as usize)),Some(LPARAM((PRF_CLIENT|PRF_ERASEBKGND|PRF_CHILDREN)as isize)));}
         }else{ensure!(unsafe{PrintWindow(window,surface.dc,1|PW_RENDERFULLCONTENT)}.as_bool(),"native renderer rejected PrintWindow");}
+        // WM_PRINT can leave GDI commands queued against the DIB section.
+        // Synchronize before inspecting its pixels from the CPU.
+        let _ = unsafe { windows::Win32::Graphics::Gdi::GdiFlush() };
         let mut pixels=unsafe{std::slice::from_raw_parts(surface.bits,bytes)}.to_vec();
-        ensure!(pixels.chunks_exact(4).any(|pixel|pixel[..3]!=[0x7d;3]),"native renderer did not paint its raster");
+        if !pixels.chunks_exact(4).any(|pixel| pixel[..3] != [0x7d; 3]) {
+            previous = None;
+            pump(20);
+            continue;
+        }
         // GDI PrintWindow does not promise alpha, but this renderer is opaque.
         for pixel in pixels.chunks_exact_mut(4){pixel[3]=255;}
         if previous.as_ref()==Some(&pixels){return Ok((rect.right as usize,pixels));}
@@ -111,7 +121,21 @@ fn save_raster(path:&Path,pixels:&[u8],width:usize)->anyhow::Result<()>{
 }
 fn verify_background(pixels:&[u8],width:usize,dark:bool,require_ink:bool)->anyhow::Result<[u8;3]>{
     let color=background_rgb(pixels,width);let average=color.iter().map(|value|u32::from(*value)).sum::<u32>()/3;
-    ensure!(if dark{(8..96).contains(&average)}else{average>180},"native search content does not follow the actual process color scheme: dark={dark}, background={color:?}");
+    ensure!(if dark{(8..96).contains(&average)}else{average>180},"native folder content does not follow the actual process color scheme: dark={dark}, background={color:?}");
+    // Sorting by name can leave just that column white even while other
+    // columns use the correct palette. Sample a band away from the two rows.
+    if dark && require_ink {
+        let height = pixels.len() / (width * 4);
+        let header_ink = pixels.chunks_exact(width*4).take(22)
+            .flat_map(|row| row[..width/6*4].chunks_exact(4))
+            .filter(|p| p[..3].iter().all(|v| *v > 150)).count();
+        ensure!(header_ink > 5, "dark header labels are not legible");
+        for (label, y) in [("header", 10), ("sorted column", height*3/4)] {
+            let band = &pixels[y*width*4..(y*width+width/4)*4];
+            let light = band.chunks_exact(4).filter(|px| px[..3].iter().all(|v| *v > 180)).count();
+            ensure!(light < width/8, "{label} still has a white background");
+        }
+    }
     // Reject a blank/cached PrintWindow frame even if its solid black happens
     // to meet the dark-background threshold.
     let mut ink=0;for pixel in pixels[..pixels.len().min(width*120*4)].chunks_exact(4){if [pixel[2],pixel[1],pixel[0]].iter().zip(color).any(|(a,b)|a.abs_diff(b)>45){ink+=1;}}
@@ -141,6 +165,20 @@ fn view_order(folder:&IFolderView2)->windows::core::Result<Vec<PathBuf>>{
     let order=windows::Win32::UI::Shell::_SVGIO(windows::Win32::UI::Shell::SVGIO_ALLVIEW.0|windows::Win32::UI::Shell::SVGIO_FLAG_VIEWORDER.0);
     let items:windows::Win32::UI::Shell::IShellItemArray=unsafe{folder.Items(order)}?;
     let mut paths=Vec::new();for index in 0..unsafe{items.GetCount()}?{if let Some(path)=filesystem_path(&unsafe{items.GetItemAt(index)}?)?{paths.push(path);}}Ok(paths)
+}
+fn wait_for_order(folder: &IFolderView2, expected: &[PathBuf]) -> anyhow::Result<()> {
+    // The classic Shell list can temporarily remove every view item while
+    // applying a sort. Only the final, exact two-item order is a success.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match view_order(folder) {
+            Ok(actual) if actual == expected => return Ok(()),
+            Err(error) if !missing_selection(&error) && error.code().0 as u32 != 0x8000000a => return Err(error.into()),
+            _ => {}
+        }
+        ensure!(Instant::now() < deadline, "results did not reach the requested order: {}", sort_observation(folder));
+        pump(10);
+    }
 }
 fn sort_observation(folder:&IFolderView2)->serde_json::Value{
     let count=unsafe{folder.GetSortColumnCount()}.unwrap_or(0);let mut columns=vec![windows::Win32::UI::Shell::SORTCOLUMN::default();count.max(0)as usize];
@@ -220,7 +258,7 @@ fn exercise_results_palette(output:PathBuf,vista_layout:bool)->anyhow::Result<se
             let view=unsafe{host.current_view()}?;let folder:IFolderView2=view.cast()?;
             let deadline=Instant::now()+Duration::from_secs(3);
             while unsafe{folder.ItemCount(windows::Win32::UI::Shell::SVGIO_ALLVIEW)}.unwrap_or(0)!=2{ensure!(Instant::now()<deadline,"fixture results did not materialize");pump(10);}
-            if index>0{ensure!(view_order(&folder)?==insertion,"reused view changed the backend-sorted page order");}
+            if index>0{wait_for_order(&folder, &insertion)?;}
             let mut name_key=PROPERTYKEY::default();unsafe{windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName(windows::core::w!("System.ItemNameDisplay"),&mut name_key)}?;
             // Change the requested order as the column-header action does.
             // Streamed pages already arrive in the requested backend order.
@@ -228,18 +266,11 @@ fn exercise_results_palette(output:PathBuf,vista_layout:bool)->anyhow::Result<se
             // sort directions, rather than relying on an unchanged descriptor.
             let ascending=windows::Win32::UI::Shell::SORTCOLUMN{propkey:name_key,direction:windows::Win32::UI::Shell::SORT_ASCENDING};
             unsafe{folder.SetSortColumns(&[ascending])}?;pump(30);
-            let ascending_deadline=Instant::now()+Duration::from_secs(3);
-            while view_order(&folder)?!=row_paths{ensure!(Instant::now()<ascending_deadline,"result rows did not honor ascending name sorting");pump(10);}
+            wait_for_order(&folder, &row_paths)?;
             let descending=windows::Win32::UI::Shell::SORTCOLUMN{propkey:name_key,direction:windows::Win32::UI::Shell::SORT_DESCENDING};
             unsafe{folder.SetSortColumns(&[descending])}?;
             println!("{}",serde_json::json!({"phase":"results-after-sort","host":host_index,"query":index,"view":sort_observation(&folder)}));
-            let deadline=Instant::now()+Duration::from_secs(3);
-            loop{
-                let order=windows::Win32::UI::Shell::_SVGIO(windows::Win32::UI::Shell::SVGIO_ALLVIEW.0|windows::Win32::UI::Shell::SVGIO_FLAG_VIEWORDER.0);
-                let items:windows::Win32::UI::Shell::IShellItemArray=unsafe{folder.Items(order)}?;
-                if unsafe{items.GetCount()}?==2&&filesystem_path(&unsafe{items.GetItemAt(0)}?)?.as_ref()==Some(&row_paths[1]){break;}
-                ensure!(Instant::now()<deadline,"result rows did not honor descending name sorting: {}",sort_observation(&folder));pump(10);
-            }
+            wait_for_order(&folder, &[row_paths[1].clone(), row_paths[0].clone()])?;
             let flags=(windows::Win32::UI::Shell::FWF_FULLROWSELECT|windows::Win32::UI::Shell::FWF_SHOWSELALWAYS).0 as u32;
             unsafe{folder.SetCurrentFolderFlags(flags,flags)}?;
             let selected=(windows::Win32::UI::Shell::SVSI_SELECT.0|windows::Win32::UI::Shell::SVSI_FOCUSED.0|windows::Win32::UI::Shell::SVSI_NOTAKEFOCUS.0)as u32;
@@ -310,4 +341,77 @@ fn native_results_renderer_receives_palette_after_fill_and_reuse()->anyhow::Resu
     if report_path.exists(){use std::os::windows::fs::MetadataExt;ensure!(fs::symlink_metadata(&report_path)?.file_attributes()&0x400==0,"report target is a reparse point");}
     fs::write(report_path,serde_json::to_vec_pretty(&report)?)?;println!("{report}");
     result.and_then(|report|{ensure!(report["state"]=="passed","native ResultsFolder visual checks failed: {}",report["visual_failures"]);Ok(())})
+}
+
+
+#[test]
+#[ignore = "Private desktop, transient empty folder and filtered Recycle Bin, no user input"]
+fn native_folder_and_recycle_bin_follow_color_changes() -> anyhow::Result<()> {
+    ensure!(!crate::theme::high_contrast(), "requires normal contrast");
+    let root = PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output")?);
+    super::native_theme_test_context::private_desktop("bin-colors", move || {
+        let _controls = super::native_theme_test_context::CommonControls::activate(Some(&root))?;
+        let _theme = ProcessTheme::capture()?;
+        unsafe { OleInitialize(None) }?;
+        struct Apartment;
+        impl Drop for Apartment { fn drop(&mut self) { unsafe { OleUninitialize() } } }
+        let _apartment = Apartment;
+        let class = windows::core::w!("ZSDesk.BinPalette.Regression");
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+        unsafe { RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance,
+            lpszClassName: class, ..Default::default() }) };
+        struct Owner(HWND);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                pump(15);
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let owner = Owner(unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, None,
+            WS_POPUP | WS_CLIPCHILDREN, 40, 40, 640, 380, None, None, Some(instance), None) }?);
+        unsafe { let _ = ShowWindow(owner.0, SW_SHOWNOACTIVATE); }
+        let empty = root.join(format!("empty-{}", std::process::id()));
+        fs::create_dir(&empty)?;
+        struct Empty(PathBuf);
+        impl Drop for Empty { fn drop(&mut self) { let _ = fs::remove_dir(&self.0); } }
+        let _empty = Empty(empty.clone());
+        let mut failures = Vec::new();
+        for dark in [true, false, true] {
+            scheme(dark);
+            crate::theme::allow_dark_for_window(owner.0, dark);
+            crate::theme::set_dark_frame(owner.0, dark);
+            let host = unsafe { ExplorerBrowserHost::create_transient(owner.0,
+                RECT { left: 0, top: 0, right: 640, bottom: 380 }, false, Panes::default()) }?;
+            host.set_content_background(dark, if dark { 0x191919 } else { 0xfafafa });
+            host.set_picker("\0", true, false);
+            let bin = ShellLocation::Shell { parsing_name: "shell:RecycleBinFolder".into(),
+                title: "Recycle Bin".into(), pidl: None };
+            for (name, location) in [("bin-first", bin.clone()), ("folder", ShellLocation::Path(empty.clone())), ("bin", bin)] {
+                unsafe { host.navigate(&location) }?;
+                let until = Instant::now() + Duration::from_secs(5);
+                let view = loop {
+                    pump(15);
+                    if !host.navigation_pending.get() {
+                        if let Ok(view) = unsafe { host.current_view() } {
+                            if !renderers(unsafe { view.GetWindow() }?).is_empty() { break view; }
+                        }
+                    }
+                    ensure!(Instant::now() < until, "{name} view did not complete");
+                };
+                pump(90);
+                let folder: IFolderView2 = view.cast()?;
+                ensure!(unsafe { folder.ItemCount(windows::Win32::UI::Shell::SVGIO_ALLVIEW) }? == 0,
+                    "fixture must not contain rows");
+                let hwnd = unsafe { view.GetWindow() }?;
+                let (width, pixels) = capture_renderer(hwnd)?;
+                let rgb = background_rgb(&pixels, width);
+                println!("{name} dark={dark} rgb={rgb:?}");
+                if let Err(error) = verify_background(&pixels, width, dark, false) {
+                    failures.push(format!("{name} {error}"));
+                }
+            }
+        }
+        ensure!(failures.is_empty(), "{failures:?}");
+        Ok(())
+    })
 }

@@ -43,17 +43,6 @@ impl WindowState {
                 self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
                 self.relayout();self.theme_children();self.position_children();self.invalidate();
             }
-            ACTION_EMPTY_BIN if self.browser_role==BrowserRole::RecycleBin && self.pending.is_none()
-                && self.navigation_epoch==_value as u64 && self.browser.as_ref().is_some_and(|b|{
-                    use windows::{core::Interface, Win32::UI::Shell::{IFolderView2,SVGIO_ALLVIEW}};
-                    unsafe{b.current_view().and_then(|v|v.cast::<IFolderView2>()).and_then(|v|v.ItemCount(SVGIO_ALLVIEW))}.is_ok_and(|n|n==0)
-                }) => {
-                context_menu::close(self.hwnd);
-                match self.reset_browser_host(){
-                    Ok(())=>{self.release_idle_graphics();unsafe{self.navigate_current();}},
-                    Err(error)=>self.show_message(error.to_string()),
-                }
-            }
             ACTION_FOLDER_FILTER => self.edit_folder_filter(),
             ACTION_PICKER_JUMP if self.picker.is_some() => {
                 if let Some(path)=super::listary::most_recent_folder(&self.config_path){
@@ -524,7 +513,7 @@ impl WindowState {
                 self.open_chevron = None;
                 self.invalidate_rect(self.layout.nav_row);
                 if let Some(n) = choice.and_then(|c| c.strip_prefix('c').and_then(|n| n.parse::<usize>().ok())) {
-                    if let Some(child) = children.get(n) { unsafe { self.open_folder(child.location.clone(), false); } }
+                    if let Some(child) = children.get(n) { unsafe { self.open_folder(child.location.clone(), FolderSource::AddressMenu); } }
                 }
             }
             CrumbPart::Overflow => {
@@ -937,7 +926,7 @@ impl WindowState {
 
     unsafe fn app_menu(&mut self) {
         self.sync_search_preferences();
-        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.open_folders_in_new_tab=saved.ui.open_folders_in_new_tab;self.session.ui.startup_location=saved.ui.startup_location;
+        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.set_tab_sources(saved.ui.tab_sources());self.session.ui.startup_location=saved.ui.startup_location;
             self.session.ui.confirm_close_tab=saved.ui.confirm_close_tab;
             self.session.ui.confirm_close_window=saved.ui.confirm_close_window;
             self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
@@ -1100,7 +1089,8 @@ impl WindowState {
         let old = &mut self.session.ui;
         let rebuild = old.navigation_show_network != ui.navigation_show_network
             || old.navigation_show_recycle_bin != ui.navigation_show_recycle_bin
-            || old.navigation_expand_this_pc != ui.navigation_expand_this_pc;
+            || old.navigation_expand_this_pc != ui.navigation_expand_this_pc
+            || old.navigation_spacing != ui.navigation_spacing || old.navigation_style != ui.navigation_style;
         let expand = old.navigation_auto_expand != ui.navigation_auto_expand;
         old.navigation_show_network = ui.navigation_show_network;
         old.navigation_show_recycle_bin = ui.navigation_show_recycle_bin;
@@ -1108,7 +1098,9 @@ impl WindowState {
         old.navigation_auto_expand = ui.navigation_auto_expand;
         old.mouse_gestures = ui.mouse_gestures;
         old.double_click_close_tab = ui.double_click_close_tab;
-        old.open_folders_in_new_tab = ui.open_folders_in_new_tab;
+        old.set_tab_sources(ui.tab_sources());
+        old.navigation_spacing = ui.navigation_spacing;
+        old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
         if rebuild { self.rebuild_navigation_tree(); }
         else if expand && self.pending.is_none() && !matches!(self.current_location(), ShellLocation::Search{..}) {
@@ -1121,7 +1113,8 @@ impl WindowState {
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
             "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab")
-            || id.starts_with("navigation-this-pc-") {
+            || id.starts_with("navigation-this-pc-") || id.starts_with("navigation-spacing-")
+            || id.starts_with("navigation-style-") || id.starts_with("open-in-tab-") || id == "open-folders-new-tab" {
             let system_expand = self.navigation_auto_expand();
             match storage::update_shared_ui(&self.config_path, |ui| {
                 if id == "navigation-auto-expand" { ui.navigation_auto_expand.get_or_insert(system_expand); }
@@ -1204,10 +1197,9 @@ impl WindowState {
             }
             return;
         }
-        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab" | "open-folders-new-tab" | "confirm-close-tab" | "confirm-close-window") {
+        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab" | "confirm-close-tab" | "confirm-close-window") {
             let field: fn(&mut zsdesk_core::model::explorer::ExplorerUi) -> &mut bool = match id {
                 "right-click-close-tab" => |ui| &mut ui.right_click_close_tab,
-                "open-folders-new-tab" => |ui| &mut ui.open_folders_in_new_tab,
                 "confirm-close-tab" => |ui| &mut ui.confirm_close_tab,
                 "confirm-close-window" => |ui| &mut ui.confirm_close_window,
                 _ => |ui| &mut ui.tab_selection_emphasis,
@@ -1270,7 +1262,7 @@ impl WindowState {
         use zsdesk_windows::integration::{self, Integration};
         let level = match id { "integration-context" => Integration::ContextMenu, "integration-default" => Integration::Default, _ => Integration::Off };
         if level == Integration::Default {
-            let text = wide(zsdesk_core::i18n::text("Win+E、文件夹、磁盘和桌面“此电脑”将用 ZSDesk 打开（仅当前用户）。\n\n修改前会备份原有设置，可随时在 ≡ → 系统集成 → 不接管系统资源管理器 中还原。\n\n继续？"));
+            let text = wide(zsdesk_core::i18n::text("Win+E、文件夹、磁盘、此电脑和回收站将用 ZSDesk 打开，替换当前用户的对应打开方式。\n\n修改前会备份原有设置，可随时在 ≡ → 系统集成 → 不接管系统资源管理器 中还原。\n\n继续？"));
             if unsafe { MessageBoxW(Some(self.hwnd), pcwstr(&text), PCWSTR(wide("默认用 ZSDesk 打开").as_ptr()), MB_OKCANCEL | MB_ICONQUESTION) } != IDOK { return; }
         }
         let Ok(exe) = std::env::current_exe() else { return };
@@ -1282,7 +1274,7 @@ impl WindowState {
                 let message=match level {
                 Integration::Off => zsdesk_core::i18n::text("已恢复接管前的文件夹设置").into(),
                 Integration::ContextMenu => zsdesk_core::i18n::text("已添加右键菜单“使用 ZSDesk 打开”").into(),
-                Integration::Default => zsdesk_core::i18n::text("Win+E、文件夹、磁盘和此电脑将默认用 ZSDesk 打开").into(),
+                Integration::Default => zsdesk_core::i18n::text("已设置默认打开方式，包括文件夹、磁盘、此电脑和回收站").into(),
                 };self.show_message(message);
                 if let Err(error)=crate::routing_control::configure(&self.config_path,level==Integration::Default,self.hwnd){self.show_message(zsdesk_core::tr_format!("文件夹设置已保存；文件位置转发未更新：{error}", error=error));}
                 if let Err(error)=crate::quick_search::start_if_enabled(&self.config_path){self.show_message(zsdesk_core::tr_format!("后台接管未启动：{error}", error=error));}

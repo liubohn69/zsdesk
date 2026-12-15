@@ -151,7 +151,7 @@ impl WindowState {
             }
             location => location,
         };
-        if new_tab { unsafe { self.new_tab(target); } } else { unsafe { self.open_folder(target, false); } }
+        if new_tab { unsafe { self.new_tab(target); } } else { unsafe { self.open_folder(target, FolderSource::Bookmarks); } }
     }
     /// Opens every folder of a category (nested ones included) as new tabs;
     /// file links are skipped so a category never launches programs.

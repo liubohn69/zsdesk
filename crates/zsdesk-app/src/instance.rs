@@ -17,6 +17,8 @@ pub(crate) fn try_own_session(path:&Path)->Result<Option<Instance>>{
     Ok((!existed).then_some(owner))
 }
 pub const OPEN_MAGIC:usize=0x5a534432;
+/// The UI is pumping Shell callbacks while holding its state. No request was queued.
+pub const OPEN_BUSY:usize=2;
 pub const DIAGNOSTICS_MAGIC:usize=0x5a534449;
 pub const ACTIVATE_MAGIC:usize=0x5a534441;
 pub const FOCUS_SEARCH_MAGIC:usize=0x5a534453;
@@ -55,6 +57,9 @@ pub unsafe fn activate(hwnd:HWND)->bool{
 /// Forwarding permission and then activating from the sender would revoke the
 /// sender's inherited permission before it could use it.
 pub fn request_activation(hwnd:HWND)->bool{
+    request_activation_with_budget(hwnd,1500)
+}
+pub(crate) fn request_activation_with_budget(hwnd:HWND,timeout_ms:u32)->bool{
     unsafe {
         if GetPropW(hwnd,w!("ZSDesk.Activate.v1")).0 as usize==1{
             let mut pid=0;GetWindowThreadProcessId(hwnd,Some(&mut pid));
@@ -64,7 +69,7 @@ pub fn request_activation(hwnd:HWND)->bool{
             let mut accepted=0;
             let sent=SendMessageTimeoutW(hwnd,WM_COPYDATA,windows::Win32::Foundation::WPARAM(0),
                 windows::Win32::Foundation::LPARAM(&data as *const _ as isize),
-                SMTO_ABORTIFHUNG,1500,Some(&mut accepted));
+                SMTO_ABORTIFHUNG,timeout_ms,Some(&mut accepted));
             sent.0!=0 && accepted==1
         }else{
             // Older receivers do not implement the activation message. Keep
@@ -101,12 +106,16 @@ pub fn property(path:&Path)->Vec<u16>{
 }
 pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>)->Result<Option<Instance>>{
     let key=property(path);
-    let handle=unsafe {CreateMutexW(None,false,PCWSTR(key.as_ptr()))?};
-    let existed=unsafe {GetLastError()}==ERROR_ALREADY_EXISTS;
-    let guard=Instance(handle);
-    if !existed{return Ok(Some(guard));}
     let deadline=Instant::now()+Duration::from_secs(3);
+    let mut busy_since = None;
     loop {
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(key.as_ptr()))? };
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let guard = Instance(handle);
+        if !existed { return Ok(Some(guard)); }
+        // Don't keep the previous owner's mutex alive while it is shutting
+        // down. A retry can become the owner if that window disappeared.
+        drop(guard);
         let mut previous=None;
         while let Ok(hwnd)=unsafe {FindWindowExW(None,previous,w!("ZSDesk.Native.Explorer"),None)} {
             previous=Some(hwnd);
@@ -117,6 +126,13 @@ pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi
             let sent=unsafe {SendMessageTimeoutW(hwnd,WM_COPYDATA,windows::Win32::Foundation::WPARAM(0),
                 windows::Win32::Foundation::LPARAM((&data as *const COPYDATASTRUCT) as isize),
                 SMTO_ABORTIFHUNG,2500,Some(&mut accepted))};
+            // A timeout is indeterminate. Only retry an explicit "not queued"
+            // reply from a view still inside its native initialization callback.
+            if sent.0 != 0 && accepted == OPEN_BUSY
+                && busy_since.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(350)
+            {
+                break;
+            }
             if sent.0==0||accepted!=1{bail!("已打开的 ZSDesk 暂时无法接收请求");}
             // Acceptance is final: an activation failure must not repeat the
             // already accepted folder open through Windows Explorer.
@@ -124,13 +140,24 @@ pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi
             return Ok(None);
         }
         if Instant::now()>=deadline {bail!("ZSDesk 正在启动，请稍后重试");}
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 pub struct OpenRequest{pub location:ShellLocation,pub selection:Option<std::ffi::OsString>,pub selections:Vec<std::ffi::OsString>}
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn retiring_owner_cannot_strand_the_first_new_request() -> Result<()> {
+        let profile = std::env::temp_dir().join(format!("zsdesk-retiring-{}.json", std::process::id()));
+        let owner = try_own_session(&profile)?.expect("fixture profile already owned");
+        let next = profile.clone();
+        let waiter = std::thread::spawn(move || enter(&next, None, None).map(|v| v.is_some()));
+        std::thread::sleep(Duration::from_millis(80));
+        drop(owner);
+        assert!(waiter.join().unwrap()?);
+        Ok(())
+    }
     #[test]fn real_request_restores_hidden_and_saved_maximized_windows(){
         assert_eq!(show_command(false,false,1),SW_SHOWNORMAL);
         assert_eq!(show_command(false,false,3),SW_SHOWMAXIMIZED);

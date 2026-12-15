@@ -196,7 +196,9 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
         next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
-        next.ui.open_folders_in_new_tab=saved.ui.open_folders_in_new_tab;
+        next.ui.set_tab_sources(saved.ui.tab_sources());
+        next.ui.navigation_spacing=saved.ui.navigation_spacing;
+        next.ui.navigation_style=saved.ui.navigation_style;
         next.ui.file_size_unit=saved.ui.file_size_unit;
         next.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
         next.ui.navigation_show_network=saved.ui.navigation_show_network;
@@ -298,6 +300,9 @@ mod tests {
             ui.navigation_show_network=false;
             ui.navigation_show_recycle_bin=false;
             ui.navigation_expand_this_pc=Some(true);
+            ui.navigation_spacing=zsdesk_core::model::explorer::NavigationSpacing::Relaxed;
+            ui.navigation_style=zsdesk_core::model::explorer::NavigationStyle::Classic;
+            ui.set_tab_sources(zsdesk_core::model::explorer::NewTabSources { bookmarks:true,tree:true,..Default::default() });
             ui.navigation_auto_expand=Some(false);
             ui.file_dialog_takeover=false;
             ui.double_click_close_tab=false;
@@ -308,6 +313,9 @@ mod tests {
             let ui=load(&path)?.ui;
             assert!(!ui.mouse_gestures && !ui.navigation_show_network && !ui.navigation_show_recycle_bin);
             assert_eq!((ui.navigation_expand_this_pc,ui.navigation_auto_expand),(Some(true),Some(false)));
+            assert_eq!(ui.navigation_spacing,zsdesk_core::model::explorer::NavigationSpacing::Relaxed);
+            assert_eq!(ui.navigation_style,zsdesk_core::model::explorer::NavigationStyle::Classic);
+            assert!(ui.tab_sources().bookmarks && ui.tab_sources().tree && !ui.tab_sources().files);
             assert!(!ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);
         }
         fs::remove_file(path)?;
