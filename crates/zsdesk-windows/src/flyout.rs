@@ -54,7 +54,7 @@ impl FlyoutItem {
 const CLASS: windows::core::PCWSTR = w!("ZSDesk.Win11Flyout");
 const TIMER: usize = 0x5A46;
 const HOVER_DELAY: Duration = Duration::from_millis(300);
-const CHECK: &str = "\u{E73E}";
+const CHECK: &str = zsui::ZsIcon::Check.windows_fluent_glyph();
 const CHEVRON: &str = "\u{E76C}";
 
 thread_local! {
@@ -310,28 +310,51 @@ fn paint(cv: &Canvas, level: &Level, colors: &Palette) {
         let enabled = item.enabled();
         let plate = RectF::new(body.x + inset, y + m.px(2.0), body.w - inset * 2.0, row.h - m.px(4.0));
         let active = level.highlight == Some(index) || level.open_child == Some(index);
-        if active && enabled { cv.round(plate, m.px(4.0), if level.pressed && level.highlight == Some(index) { colors.pressed } else { colors.hover }); }
         let color = if enabled { colors.text } else { colors.disabled };
         let icon = RectF::new(body.x + inset + content_left, y, m.px(geometry::ICON_DIP), row.h);
-        if item.checked() {
-            cv.glyph(CHECK, icon, m.px(12.0), color);
-        } else if let Some(glyph) = item.glyph() {
-            let tint = if glyph.accent && enabled { colors.accent } else { color };
-            cv.glyph(glyph.code, icon, m.px(geometry::ICON_DIP), tint);
-        }
         let right = plate.right() - content_right - chevron_space;
         let text = &level.texts[index];
         let accelerator_width = if text.accelerator.is_empty() { 0.0 } else {
             cv.gfx().measure(&text.accelerator, &accelerator_style, 4096.0).0 + m.px(geometry::ACCELERATOR_GAP_DIP)
         };
-        cv.text(&text.label, RectF::new(text_left, y, (right - accelerator_width - text_left).max(0.0), row.h), &text_style, color);
+        let size = m.px(12.0);
+        let bounds=|r:RectF|zsui::Rect{x:r.x.round() as i32,y:r.y.round() as i32,width:r.w.round() as i32,height:r.h.round() as i32};
+        let arrow=RectF::new(plate.right()-content_right-size,y,size,row.h);
+        let area=RectF::new(text_left,y,(right-accelerator_width-text_left).max(0.),row.h);
+        let mut spec=zsui::menu::MenuSpec::new();
+        let kind=if matches!(item,FlyoutItem::Submenu{..}){
+            spec.items.push(zsui::menu::MenuItemSpec::Submenu{id:None,label:text.label.clone(),enabled,menu:zsui::menu::MenuSpec::new()});
+            zsui::ZsMenuFlyoutRowKind::Submenu
+        }else{
+            spec.items.push(zsui::menu::MenuItemSpec::command(&text.label,zsui::core::Command::custom("row")).checked(item.checked()));
+            zsui::ZsMenuFlyoutRowKind::Command{checked:item.checked()}
+        };
+        // Preserve the measured hit regions and persistent submenu tracking. ZSUI
+        // owns the item visuals, including checks and submenu indications.
+        let platform=zsui::ZsPlatformStyle::current();
+        let metrics=zsui::ZsMenuFlyoutMetrics::for_platform(platform);
+        let plan=zsui::ZsMenuFlyoutRenderPlan{viewport:bounds(body),target:bounds(plate),surfaces:vec![],
+            rows:vec![zsui::ZsMenuFlyoutRowRenderPlan{path:zsui::ZsMenuFlyoutPath::root(0),
+                bounds:bounds(plate),indicator_bounds:bounds(icon),label_bounds:bounds(area),accelerator_bounds:bounds(area),
+                submenu_bounds:bounds(arrow),kind,enabled,highlighted:active}],
+            surface_radius:0,row_radius:metrics.row_radius.to_px(zsui::Dpi::new(m.scale*96.)).round_i32(),shadow_offset:0,shadow_alpha:0,platform};
+        for command in zsui::zs_menu_flyout_native_draw_plan(&plan,&spec).commands {
+            match command{
+                zsui::NativeDrawCommand::RoundFill{radius,..}=>cv.round(plate,radius as f32,if level.pressed&&level.highlight==Some(index){colors.pressed}else{colors.hover}),
+                zsui::NativeDrawCommand::Icon(g)=>{let checked=g.icon==zsui::ZsIcon::Check;
+                    cv.glyph(g.icon.windows_fluent_glyph(),if checked{icon}else{arrow},m.px(if checked{12.0}else{10.0}),if checked||!enabled{color}else{colors.secondary});}
+                zsui::NativeDrawCommand::Text(t)=>cv.text(&t.text,area,&text_style,if t.style.color==zsui::ColorRole::DisabledText{colors.disabled}else{color}),
+                _=>{}
+            }
+        }
+        if !item.checked(){
+            if let Some(glyph)=item.glyph(){
+                cv.glyph(glyph.code,icon,m.px(geometry::ICON_DIP),if glyph.accent&&enabled{colors.accent}else{color});
+            }
+        }
         if !text.accelerator.is_empty() {
             cv.text(&text.accelerator, RectF::new(text_left, y, (right - text_left).max(0.0), row.h), &accelerator_style,
                 if enabled { colors.secondary } else { colors.disabled });
-        }
-        if matches!(item, FlyoutItem::Submenu { .. }) {
-            let size = m.px(12.0);
-            cv.glyph(CHEVRON, RectF::new(plate.right() - content_right - size, y, size, row.h), m.px(10.0), if enabled { colors.secondary } else { colors.disabled });
         }
     }
     let max_scroll = level.max_scroll();

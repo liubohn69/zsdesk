@@ -249,6 +249,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
             let font=unsafe{windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT)};
             if !live_window(hwnd,pointer){return LRESULT(-1);}
             let buttons=unsafe{(*pointer).buttons};
+            crate::utility_panel::themed_actions(hwnd,zsdesk_windows::theme::menus_dark(),0,&[7101,7102,7103],&[]);
             for control in std::iter::once(edit).chain(buttons){
                 if !live_window(hwnd,pointer){return LRESULT(-1);}
                 unsafe{SendMessageW(control,WM_SETFONT,Some(WPARAM(font.0 as usize)),Some(LPARAM(1)));}

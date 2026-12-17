@@ -1,0 +1,3 @@
+#define RT_MANIFEST 24
+101 ICON "resources\\cleanup.ico"
+1 RT_MANIFEST "resources\\zsdesk.exe.manifest"

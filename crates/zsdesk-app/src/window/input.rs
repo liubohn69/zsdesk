@@ -29,9 +29,14 @@ impl WindowState {
     unsafe fn new_default_tab(&mut self){
         if let Ok(saved)=storage::load(&self.config_path){self.session.ui.new_tab_location=saved.ui.new_tab_location;}
         let current=self.search_controls().origin.unwrap_or_else(||self.current_location().clone());
-        let location=self.session.ui.new_tab_location.target(&current);unsafe{self.new_tab(location);}
+        let location=self.session.ui.new_tab_location.target(&current);unsafe{self.fresh_tab(location);}
     }
     pub(super) unsafe fn rebuild_tabs(&mut self) {
+        if let Some(tab)=self.session.tabs.get(self.session.active_tab){
+            self.recent_tabs.retain(|id|*id!=tab.id);
+            self.recent_tabs.push(tab.id);
+            if self.recent_tabs.len()>128{self.recent_tabs.remove(0);}
+        }
         self.side_tab_first=None;self.side_tab_wheel=0;
         self.relayout();
         unsafe { self.update_address(); }
@@ -41,6 +46,7 @@ impl WindowState {
         match id {
             ACTION_PICKER_TREE if self.picker.is_some() && self.session.ui.show_tree && self.tree.is_none() => {
                 self.tree=unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
+                if let Some(tree)=&self.tree{super::navigation_menu::attach(self.hwnd,tree,&self.config_path);}
                 self.relayout();self.theme_children();self.position_children();self.invalidate();
             }
             ACTION_FOLDER_FILTER => self.edit_folder_filter(),
@@ -609,7 +615,7 @@ impl WindowState {
         let Some(choice) = choice else { return };
         if let Some(browser) = &self.browser {
             if let Err(err) = browser.set_view_mode(choice.mode, choice.icon_size) { self.show_message(zsdesk_core::tr_format!("视图切换失败：{err}", err=err)); }
-            else { unsafe { self.capture_active(); } self.save(); }
+            else { unsafe { self.capture_active(); } self.save(); self.schedule_name_fit(); }
         }
         self.refresh_status();
     }
@@ -807,6 +813,10 @@ impl WindowState {
             spec.items.push(menus::entry(zsdesk_core::i18n::text("移动到另一栏"),"move-to-other-pane",available,false));
         }
         spec.items.push(MenuItemSpec::Separator);
+        if self.picker.is_none() {
+            spec.items.push(menus::entry(zsdesk_core::i18n::text("空间清理…"), "developer-storage",
+                self.pending.is_none() && self.identity_for_source(self.browser_source).is_some(), false));
+        }
         spec.items.push(self.search_options_menu());
         local_keys::update_menu(&mut spec,&self.session.ui.local_shortcuts);
         let choice = popup(self.hwnd, &spec, anchor);
@@ -818,6 +828,18 @@ impl WindowState {
         if let Some(id)=choice.as_deref(){if unsafe{self.apply_search_option(id)}{return;}}
         let hwnd = self.hwnd;
         match choice.as_deref() {
+            Some("developer-storage") if self.picker.is_none() && self.pending.is_none() => {
+                if let Some(id) = self.identity_for_source(self.browser_source) {
+                    let selected = self.browser.as_ref().map(|b|b.selection_paths_limit(2)).unwrap_or_default();
+                    let selected_root = match selected.as_slice() {
+                        [path] if super::space_audit::drive_root(std::path::Path::new(path)) => Some(std::path::Path::new(path)),
+                        _ => None,
+                    };
+                    if let Err(error) = super::space_audit::show(hwnd, id, &self.config_path, selected_root.or_else(||self.current_location().as_path())) {
+                        self.show_message(error.to_string());
+                    }
+                }
+            }
             Some("copy-to-other-pane")=>self.transfer_to_other_pane(false),
             Some("move-to-other-pane")=>self.transfer_to_other_pane(true),
             Some("empty-recycle-bin") if recycle=>{
@@ -891,6 +913,7 @@ impl WindowState {
         if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;}
         menu_ui.navigation_auto_expand=Some(self.navigation_auto_expand());
         let mut spec=menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::themed());
+        super::navigation_menu::menu_entry(&mut spec,super::navigation_menu::custom_order(&self.config_path));
         local_keys::update_menu(&mut spec,&menu_ui.local_shortcuts);
         spec
     }
@@ -898,6 +921,13 @@ impl WindowState {
     /// Applies a checkable preference from ≡ while the menu stays open.
     /// Actions (dialogs, windows, rebuilds) return false and close the menu.
     fn apply_menu_toggle(&mut self,id:&str)->bool{
+        if id=="quick-access-local-order" {
+            match super::navigation_menu::toggle_order(&self.config_path) {
+                Ok(())=>self.rebuild_navigation_tree(),
+                Err(e)=>self.show_message(format!("保存快速访问设置失败：{e:#}")),
+            }
+            return true;
+        }
         if id.starts_with("context-menu-") || id.starts_with("context-action-") {
             if menus::apply_context_menu_setting(&mut self.session.ui.context_menu,id){
                 if !self.persist_context_menu(){return true;}
@@ -1099,6 +1129,12 @@ impl WindowState {
         old.mouse_gestures = ui.mouse_gestures;
         old.double_click_close_tab = ui.double_click_close_tab;
         old.set_tab_sources(ui.tab_sources());
+        old.reuse_folder_tabs=ui.reuse_folder_tabs;
+        old.limit_folder_tabs=ui.limit_folder_tabs;
+        old.fast_move=ui.fast_move;
+        old.fast_delete=ui.fast_delete;
+        old.auto_name_width=ui.auto_name_width;
+        zsdesk_windows::shell::file_transfer::configure_fast_operations(ui.fast_move,ui.fast_delete);
         old.navigation_spacing = ui.navigation_spacing;
         old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
@@ -1112,7 +1148,8 @@ impl WindowState {
 
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
-            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab")
+            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|
+            "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-move"|"fast-delete")
             || id.starts_with("navigation-this-pc-") || id.starts_with("navigation-spacing-")
             || id.starts_with("navigation-style-") || id.starts_with("open-in-tab-") || id == "open-folders-new-tab" {
             let system_expand = self.navigation_auto_expand();
@@ -1121,7 +1158,11 @@ impl WindowState {
                 menus::apply_interface_setting(ui,id);
                 ui.clone()
             }) {
-                Ok(ui) => { self.sync_tree_input(&ui); self.publish_input_preferences(); },
+                Ok(ui) => {
+                    self.sync_tree_input(&ui);
+                    if id=="auto-name-width" && ui.auto_name_width { self.schedule_name_fit(); }
+                    self.publish_input_preferences();
+                },
                 Err(e) => self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e)),
             }
             return;
@@ -1308,7 +1349,7 @@ impl WindowState {
         local_keys::update_menu(&mut spec,&self.session.ui.local_shortcuts);
         match popup(self.hwnd, &spec, None).as_deref() {
             Some("new") => unsafe { self.new_default_tab() },
-            Some("duplicate") => { let location = self.session.tabs[index].current().clone(); unsafe { self.new_tab(location); } }
+            Some("duplicate") => { let location = self.session.tabs[index].current().clone(); unsafe { self.fresh_tab(location); } }
             Some("bookmark") => { let l = self.session.tabs[index].current().clone(); self.add_bookmark(l.title(), l); }
             Some("lock")=>{
                 let tab=&mut self.session.tabs[index];tab.locked=!tab.locked;let id=tab.id;let locked=tab.locked;

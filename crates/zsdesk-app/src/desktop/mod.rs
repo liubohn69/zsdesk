@@ -873,6 +873,36 @@ fn menu_target_current(request:&menu_worker::Request)->bool{
 fn menu_diagnostics()->serde_json::Value{MENU_WORKER.with(|worker|worker.borrow().as_ref().map_or(serde_json::Value::Null,menu_worker::Worker::diagnostics))}
 fn menu_request_current(generation:u64)->bool{MENU_WORKER.with(|worker|worker.borrow().as_ref().is_some_and(|worker|worker.is_current(generation)))}
 
+fn fence_commands(request:&menu_worker::Request,hidden:&[String])->Option<MenuOutcome>{
+    use zsdesk_ui::menus::{menu,item};
+    if !menu_request_current(request.generation) || !menu_target_current(request)
+        || unsafe{GetForegroundWindow()}.0 as isize!=request.foreground{return None;}
+    let mut items=Vec::new();
+    let mut command=|verb:&str,label:&'static str|{
+        if !hidden.iter().any(|v|v.eq_ignore_ascii_case(verb)){items.push(item(zsdesk_core::i18n::text(label),verb));}
+    };
+    match &request.target{
+        menu_worker::Target::Items{pidls,key}=>{
+            if pidls.len()==1 && key.is_some(){command("open","打开");command("rename","重命名");}
+            command("copy","复制");command("cut","剪切");command("delete","删除");
+        }
+        menu_worker::Target::Background{..}=>{
+            command("refresh","刷新");
+            command("paste","粘贴");
+        }
+    }
+    items.push(item(zsdesk_core::i18n::text("显示完整系统菜单…"),"full"));
+    let choice=popup(HWND(request.owner as *mut _),&menu(items),request.point)?;
+    if !menu_request_current(request.generation)||!menu_target_current(request){return None;}
+    Some(match choice.as_str(){
+        "copy"=>MenuOutcome::Copy,"cut"=>MenuOutcome::Cut,"paste"=>MenuOutcome::Paste,
+        "delete"=>MenuOutcome::Delete{permanent:false},"rename"=>MenuOutcome::Rename,"open"=>MenuOutcome::Open,
+        "refresh"=>{refresh_fence(request.fence);MenuOutcome::Dismissed},
+        "full"=>{let mut next=request.clone();next.full_menu=true;queue_menu(next);return None;},
+        _=>return None,
+    })
+}
+
 fn finish_menu_work(hwnd: HWND){
     // A Shell callback can re-enter while the desktop model is borrowed.
     // Leave the events in the queue until their cleanup and redraw can run.
@@ -893,6 +923,12 @@ fn finish_menu_work(hwnd: HWND){
         }
         menu_worker::Event::Finished{request,ids,outcome,effects,..}=>{
             let _completion=Completion(request.fence,request.generation);
+            let outcome=if let Some(hidden)=&effects.quick{
+                match fence_commands(&request,hidden){
+                    None if !menu_request_current(request.generation)=>continue,
+                    action=>Ok(action.unwrap_or(MenuOutcome::Dismissed)),
+                }
+            }else{outcome};
             // Remove the pointer plate before validating/dispatching a command
             // that may open a modal dialog. The captured target remains usable.
             if let Some(token)=request.highlight {

@@ -7,7 +7,8 @@ use zsui::{Dpi, Rect, View, ViewLayoutCx, ViewPaintCx, WindowsGdiDrawSink};
 
 const SUBCLASS: usize = 0x5a42;
 pub(super) fn owns(id: i32) -> bool {
-    matches!(id, 12 | 16 | 17 | 18) || (FIRST_FILTER..FIRST_FILTER + FILTERS.len() as i32).contains(&id)
+    matches!(id, 12 | 16 | 17 | 18)
+        || (FIRST_FILTER..FIRST_FILTER + FILTERS.len() as i32).contains(&id)
 }
 
 pub(crate) struct Buttons {
@@ -30,6 +31,9 @@ impl Buttons {
         self.dpi.set(dpi.max(96));
     }
 
+    pub fn attach_filter(self: &Rc<Self>, hwnd: HWND, index: usize) -> Result<()> {
+        self.attach(hwnd, FIRST_FILTER + index as i32)
+    }
     pub fn attach(self: &Rc<Self>, hwnd: HWND, id: i32) -> Result<()> {
         let face = Rc::new(Face {
             group: self.clone(),
@@ -82,6 +86,7 @@ struct FrameKey {
     width: i32,
     height: i32,
     checked: bool,
+    mixed: bool,
     enabled: bool,
     hot: bool,
     pressed: bool,
@@ -140,15 +145,41 @@ impl Face {
             }
             plan
         } else {
-            let mut button = if self.id == IDOK.0 {
+            let mut button = if self.id == -1 {
+                zsui::checkbox::<()>(&key.label, key.checked)
+            } else if self.id == IDOK.0 {
                 zsui::primary_button::<()>(&key.label)
             } else {
-                zsui::button::<()>(&key.label)
-            }.enabled(key.enabled);
+                let icon = match key.label.as_str() {
+                    "返回选盘" | "返回清理" | "返回分类" | "返回结果" | "返回" => {
+                        Some(zsui::ZsIcon::Back)
+                    }
+                    "重新扫描" => Some(zsui::ZsIcon::Refresh),
+                    "清理规则" => Some(zsui::ZsIcon::Info),
+                    "切换磁盘" => Some(zsui::ZsIcon::ChevronDown),
+                    "更多检查" => Some(zsui::ZsIcon::More),
+                    "选择文件夹" | "打开所在位置" => Some(zsui::ZsIcon::Folder),
+                    _ => None,
+                };
+                if let Some(icon) = icon {
+                    zsui::toolbar_button::<()>(&key.label, icon)
+                } else {
+                    zsui::button::<()>(&key.label)
+                }
+            }
+            .enabled(key.enabled);
             button.layout(&mut ViewLayoutCx::new(bounds, dpi));
             let mut cx = ViewPaintCx::new(dpi);
             button.paint(&mut cx);
-            cx.into_plan()
+            let mut plan = cx.into_plan();
+            if key.mixed {
+                for c in &mut plan.commands {
+                    if let zsui::NativeDrawCommand::Icon(i) = c {
+                        i.icon = zsui::ZsIcon::Minimize;
+                    }
+                }
+            }
+            plan
         };
         WindowsGdiDrawSink::with_palette_contrast_and_dpi(dc.0, colors, key.contrast, dpi)
             .draw_native_plan(&plan);
@@ -178,7 +209,12 @@ impl Face {
             dpi: self.group.dpi.get(),
             width,
             height,
-            checked: self.id == FIRST_FILTER + self.group.selected.get() as i32,
+            checked: if self.id == -1 {
+                unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None) }.0 != 0
+            } else {
+                self.id == FIRST_FILTER + self.group.selected.get() as i32
+            },
+            mixed: self.id == -1 && unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None) }.0 == 2,
             enabled,
             hot: enabled && self.hot.get(),
             pressed: enabled
@@ -255,7 +291,7 @@ fn bound_face(hwnd: HWND) -> Option<Rc<Face>> {
     }
 }
 pub(super) fn owner_draw(item: &DRAWITEMSTRUCT) -> bool {
-    if item.CtlType != ODT_BUTTON || !owns(item.CtlID as i32) {
+    if item.CtlType != ODT_BUTTON {
         return false;
     }
     let Some(face) = bound_face(item.hwndItem) else {
@@ -279,6 +315,11 @@ unsafe extern "system" fn procedure(
             drop(Rc::from_raw(ptr));
         }
         return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+    }
+    if msg == BM_SETCHECK {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
     if msg == WM_ERASEBKGND {
         return LRESULT(1);

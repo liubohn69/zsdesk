@@ -1,4 +1,4 @@
-﻿#ifndef SourceDir
+#ifndef SourceDir
 #error SourceDir must point to a verified ZSDesk payload
 #endif
 #ifndef OutputDir
@@ -85,7 +85,7 @@ DisableDirPage=yes
 OutputDir={#OutputDir}
 OutputBaseFilename=ZSDesk-{#MyAppVersion}-{#Edition}-x64-setup
 Compression=lzma2/ultra64
-LZMADictionarySize=16384
+LZMADictionarySize=8192
 LZMANumFastBytes=273
 MergeDuplicateFiles=yes
 SolidCompression=yes
@@ -138,6 +138,7 @@ Type: files; Name: "{app}\vcruntime140_1.dll"
 Name: "{group}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModelID: "{#ProductModelId}"; Check: not WizardNoIcons
 Name: "{autodesktop}\{#ProductName}"; Filename: "{app}\ZSDesk.exe"; AppUserModelID: "{#ProductModelId}"; Tasks: desktopicon; Check: not WizardNoIcons
 #if Edition != "desktop-box"
+Name: "{group}\{cm:Cleanup}"; Filename: "{app}\ZSDesk.exe"; Parameters: "--cleanup"; IconFilename: "{app}\ZSDesk.exe"; IconIndex: 1; Check: (not WizardNoIcons) and InstallCleanupShortcut
 Name: "{group}\{cm:Fences}"; Filename: "{app}\ZSDesk.exe"; Parameters: "--desktop"; Check: InstallFenceShortcut
 #endif
 
@@ -147,6 +148,8 @@ Filename: "{app}\ZSDesk.exe"; Description: "{cm:LaunchProgram,ZSDesk}"; Flags: n
 #endif
 
 [CustomMessages]
+chinesesimp.Cleanup=空间清理
+english.Cleanup=Storage cleanup
 chinesesimp.CoreModule=文件管理、搜索和预览
 english.CoreModule=Files, search and preview
 chinesesimp.DesktopModule=桌面格子
@@ -259,6 +262,11 @@ begin
   if DesktopModule.Checked then Result := Result + 2;
   if NetworkModule.Checked then Result := Result + 4;
   if ThemeModule.Checked then Result := Result + 8;
+end;
+
+function InstallCleanupShortcut: Boolean;
+begin
+  Result := (ModuleBits and 1) <> 0;
 end;
 
 function InstallFenceShortcut: Boolean;

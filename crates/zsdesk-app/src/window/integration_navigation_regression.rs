@@ -93,6 +93,9 @@ fn bookmark_and_address_navigation(runner: &Runner, output: &Path) -> Result<()>
     {
         let mut slot = runner.slot.borrow_mut();
         let state = slot.as_mut().unwrap();
+        let initial = storage::load(&state.config_path)?;
+        ensure!(initial.tabs.len()==1 && initial.current_location()==&original,
+            "first completed navigation must persist the real tab before preference changes");
         state.session.bookmarks = vec![Bookmark::link(90, "收藏目标".into(), ShellLocation::Path(shortcut), None)];
         state.session.ui.show_bookmarks = true;
         state.session.ui.bookmark_display = zsdesk_core::model::explorer::BookmarkDisplay::Expanded;
@@ -131,7 +134,12 @@ fn bookmark_and_address_navigation(runner: &Runner, output: &Path) -> Result<()>
         unsafe { state.travel(true); }
     }
     settled(runner)?;
-    ensure!(path(runner) == original, "history did not stay in the original tab");
+    {
+        let slot = runner.slot.borrow();
+        let session = &slot.as_ref().unwrap().session;
+        ensure!(session.tabs.len()==1 && session.active_tab==0 && session.current_location()==&original,
+            "history did not stay in the original tab: {} tabs, active index {}", session.tabs.len(), session.active_tab);
+    }
     unsafe { runner.slot.borrow_mut().as_mut().unwrap().open_bookmark(0, false); }
     settled(runner)?;
     {
@@ -181,6 +189,12 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
     unsafe { SendMessageW(runner.hwnd, WM_TREE_NAVIGATE, None, Some(LPARAM(tree as isize))); }
     settled(&runner)?;
     ensure!(opened(3) && path(&runner).as_path()==Some(third.as_path()), "tree default did not open a new tab");
+    unsafe{runner.slot.borrow_mut().as_mut().unwrap().open_bookmark(0,false);}
+    settled(&runner)?;
+    ensure!(opened(3) && path(&runner).as_path()==Some(second.as_path()), "duplicate bookmark was not reused");
+    unsafe{runner.slot.borrow_mut().as_mut().unwrap().open_folder(ShellLocation::Path(third.clone()),FolderSource::Tree);}
+    settled(&runner)?;
+    ensure!(opened(3) && path(&runner).as_path()==Some(third.as_path()),"duplicate tree target was not reused");
     for (source,location) in [(FolderSource::Files,first.clone()),(FolderSource::AddressMenu,ShellLocation::Path(second.clone()))] {
         unsafe { runner.slot.borrow_mut().as_mut().unwrap().open_folder(location.clone(), source); }
         settled(&runner)?;
@@ -211,7 +225,10 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
             }
             let pixels = unsafe { std::slice::from_raw_parts(surface.bits, surface.pixel_bytes() as usize) };
             let dark = runner.slot.borrow().as_ref().unwrap().dark;
-            let fill = if dark { [255,207,145] } else { [158,90,0] };
+            let fill = if dark { [255,207,145] } else {
+                use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_HIGHLIGHT};
+                let [r,g,b,_]=unsafe{GetSysColor(COLOR_HIGHLIGHT)}.to_le_bytes();[b,g,r]
+            };
             let mut ink = 0;
             let mut tinted = 0;
             for row in pixels.chunks_exact(rect.right as usize*4) {
@@ -406,6 +423,52 @@ fn native_side_buttons_and_listary_folder_contract()->Result<()> {
 }
 
 #[test]
+#[ignore = "Real Shell view on an unswitched private desktop"]
+fn native_auto_name_width_and_tab_limit() -> Result<()> {
+    isolated_navigation("auto-width", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        let short=root.join("short");
+        let long=root.join("long");
+        fs::create_dir_all(&short)?;
+        fs::create_dir_all(&long)?;
+        fs::write(short.join("a.txt"),b"sample")?;
+        fs::write(long.join("测试名称列自动调整宽度的长文件名-很长的文件名-01234567890123456789.txt"),b"sample")?;
+        let runner=create(root)?;
+        let width=|dir:&Path|->Result<u32>{
+            go(&runner,dir)?;
+            {
+                let state=runner.slot.borrow();
+                let state=state.as_ref().unwrap();
+                state.browser.as_ref().unwrap().set_view_mode(4,16)?;
+                state.schedule_name_fit();
+            }
+            pump(runner.hwnd,550);
+            let slot=runner.slot.borrow();
+            let (columns,_)=slot.as_ref().unwrap().browser.as_ref().unwrap().current_columns().context("columns")?;
+            Ok(columns.first().context("name")?.width)
+        };
+        let narrow=width(&short)?;
+        let wide=width(&long)?;
+        ensure!(wide>narrow+40,"Name column was not fitted: {narrow} -> {wide}");
+        super::interaction_regression::side_tab_controls(&runner.slot,runner.hwnd)?;
+        let mut slot=runner.slot.borrow_mut();
+        let state=slot.as_mut().unwrap();
+        state.session.ui.limit_folder_tabs=true;
+        for _ in 0..10{
+            let id=state.session.take_id();
+            state.session.tabs.push(ExplorerTab::new(id,ShellLocation::Path(short.clone())));
+        }
+        state.session.tabs[1].locked=true;
+        let current=state.session.active_tab().id;
+        state.make_tab_room();
+        ensure!(state.session.tabs.len()==10 && state.session.active_tab().id==current && state.session.tabs[1].locked
+            && state.closed_tabs.len()==1,"automatic tab retirement lost a live or locked tab");
+        Ok(serde_json::json!({"short_width":narrow,"long_width":wide,"restorable":true}))
+    })
+}
+
+#[test]
 #[ignore = "Real address edit pixels and per-source navigation on a private desktop"]
 fn native_tab_sources_and_address_selection_contrast() -> Result<()> {
     isolated_navigation("sources", |root| {
@@ -437,4 +500,44 @@ fn isolated_navigation(name: &str, exercise: fn(&Path) -> Result<serde_json::Val
     let closed=unsafe { CloseDesktop(desktop) }!=0;let current=unsafe { GetForegroundWindow() };let mut pid=0;unsafe { GetWindowThreadProcessId(current,Some(&mut pid)); }
     let isolated=pid!=std::process::id();let report=serde_json::json!({"state":if checks.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":checks.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"test_did_not_activate":isolated,"foreground_unchanged":foreground==current,"desktop_switched":false});
     fs::write(output.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");checks?;ensure!(closed&&isolated,"desktop cleanup/isolation failed");Ok(())
+}
+
+#[test]
+#[ignore="Hidden Shell view on a private desktop. Operates only on generated test data."]
+fn native_file_edit_does_not_accept_a_stale_parent_completion()->Result<()>{
+    isolated_navigation("edit-stability",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let runner=create(root)?;
+        let original=path(&runner);
+        let folder=original.as_path().context("ordinary fixture")?.to_path_buf();
+        let child=folder.join("temporary-child");fs::create_dir_all(&child)?;
+        let sample=child.join("only-a-fixture.txt");fs::write(&sample,b"temporary")?;
+        let leaf=ShellLocation::Path(child.clone());
+        go(&runner,&child)?;
+        let before=path(&runner);ensure!(before==leaf,"child navigation did not settle");
+        let view=view(&runner)?;
+        zsdesk_windows::shell::file_transfer::note_edit(view);
+        ensure!(zsdesk_windows::shell::file_transfer::recent_edit(view),"missing view edit tag");
+        fs::remove_file(&sample)?;
+        unsafe{runner.slot.borrow_mut().as_mut().unwrap().navigation_completed(original.clone());}
+        pump(runner.hwnd,160);
+        ensure!(path(&runner)==before,"stale parent completion displaced the edited directory");
+        let created=child.join("新建文件夹");fs::create_dir_all(&created)?;
+        unsafe{runner.slot.borrow_mut().as_mut().unwrap().navigation_completed(original.clone());}
+        pump(runner.hwnd,160);
+        ensure!(path(&runner)==before,"creation displaced the edited directory");
+        let started=Instant::now();
+        unsafe{runner.slot.borrow_mut().as_mut().unwrap().travel(true);}
+        settled(&runner)?;ensure!(path(&runner)==original,"explicit Back was blocked");
+        let back_ms=started.elapsed().as_millis();
+        let start=Instant::now();go(&runner,&child)?;let enter_ms=start.elapsed().as_millis();
+        let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+        let ticket=state.identity_for_source(state.browser_source).context("pane")?;
+        let old=state.session.tabs.len();drop(slot);
+        ensure!(pane_input::post(runner.hwnd,ticket,pane_input::Intent::OpenExplicit{path:created.clone(),new_window:false}),"new tab dispatch failed");
+        settled(&runner)?;ensure!(path(&runner).as_path()==Some(created.as_path()),"new tab location");
+        ensure!(runner.slot.borrow().as_ref().unwrap().session.tabs.len()==old+1,"new tab lost");
+        Ok(serde_json::json!({"stale_parent_ignored":true,"explicit_navigation":true,"new_tab":true,
+          "back_ms_including_pump":back_ms,"enter_ms_including_pump":enter_ms}))
+    })
 }

@@ -1,5 +1,6 @@
 [package]
 name = "zsdesk-app"
+default-run = "zsdesk-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,8 +19,9 @@ serde.workspace = true
 roxmltree = "0.21.1"
 sha2 = "0.10.9"
 blake3 = "=1.8.2"
+zip = { version = "2.4.2", default-features = false, features = ["flate2", "deflate-flate2"] }
 aes = "0.8.4"
-zsui = { path = "../../../zsui", default-features = false, features = ["button", "auto-suggest", "toggle-button", "table", "windows-gdi"] }
+zsui = { path = "../../../zsui", default-features = false, features = ["button", "auto-suggest", "toggle-button", "table", "windows-gdi", "checkbox", "progress", "icon", "badge", "label", "dialog", "info-bar"] }
 
 [features]
 menu-visual-qa = ["zsdesk-windows/menu-visual-qa"]

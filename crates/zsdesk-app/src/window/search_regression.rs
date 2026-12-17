@@ -209,6 +209,7 @@ fn side_tabs(runner: &OwnedRunner, output: &Path) -> Result<Value> {
             let mut state = runner.slot.borrow_mut();
             let state = state.as_mut().unwrap();
             state.session.ui.tab_placement = placement;
+            state.session.ui.dense_side_tabs = placement==TabPlacement::Right;
             state.relayout();
             state.position_children();
         }

@@ -88,6 +88,7 @@ pub struct ChromeInput<'a> {
     pub tab_placement:zsdesk_core::model::explorer::TabPlacement,
     pub side_tabs_width:i32,
     pub side_tabs_compact:bool,
+    pub dense_side_tabs:bool,
     pub width: i32,
     pub height: i32,
     pub dpi: u32,
@@ -549,8 +550,11 @@ impl ChromeLayout {
             let left=input.tab_placement==zsdesk_core::model::explorer::TabPlacement::Left;
             layout.tab_splitter=Rect::clamped(if left{x+panel_width-s(SPLITTER_W)}else{x},layout.tab_panel.y,s(SPLITTER_W),layout.tab_panel.height);
             layout.tabs.clear();
-            let row=s(if input.side_tabs_compact{30}else{36});let top=layout.tab_panel.y+s(6);
-            let bottom=(layout.tab_panel.bottom()-row-s(10)).max(top);
+            let dense=input.dense_side_tabs;
+            let row=s(if dense{23}else if input.side_tabs_compact{30}else{36});
+            let pad=if dense{s(2)}else{s(6)};
+            let top=layout.tab_panel.y+pad;
+            let bottom=(layout.tab_panel.bottom()-row-if dense{pad}else{s(10)}).max(top);
             let visible=((bottom-top)/row).max(0)as usize;
             let first=first_visible(input.tab_count,input.active_tab,visible);
             let scroll=input.tab_count>visible&&visible>0;
@@ -558,11 +562,13 @@ impl ChromeLayout {
             let inset_right=if left{s(SPLITTER_W)}else{0};
             if scroll{layout.tab_scroll_track=Rect::clamped(x+panel_width-inset_right-s(10),top,s(8),visible as i32*row);}
             for (position,index) in (first..(first+visible).min(input.tab_count)).enumerate(){
-                let rect=Rect::clamped(x+inset_left+s(6),top+position as i32*row,panel_width-inset_left-inset_right-s(12)-if scroll{s(10)}else{0},row-s(2));
-                let close=Rect::clamped(rect.right()-s(28),rect.y+(rect.height-s(24))/2,s(24),s(24));
+                let rect=Rect::clamped(x+inset_left+pad,top+position as i32*row,panel_width-inset_left-inset_right-2*pad-if scroll{s(10)}else{0},row-if dense{0}else{s(2)});
+                let size=s(if dense{20}else{24}).min(rect.height);
+                let close=Rect::clamped(rect.right()-size-if dense{0}else{s(4)},rect.y+(rect.height-size)/2,size,size);
                 layout.tabs.push(TabSlot{index,rect,close,show_close:true});
             }
-            layout.new_tab=Rect::clamped(x+inset_left+s(6),(layout.tab_panel.bottom()-row-s(4)).max(layout.tab_panel.y),panel_width-inset_left-inset_right-s(12),row);
+            let add_y=if dense{top+layout.tabs.len() as i32*row}else{(layout.tab_panel.bottom()-row-s(4)).max(layout.tab_panel.y)};
+            layout.new_tab=Rect::clamped(x+inset_left+pad,add_y,panel_width-inset_left-inset_right-2*pad,row.min(layout.tab_panel.bottom()-add_y));
             layout.set_tab_viewport(input.tab_count,first);
             for rect in [&mut layout.nav_row,&mut layout.back,&mut layout.forward,&mut layout.up,&mut layout.refresh,&mut layout.address,&mut layout.search,
                 &mut layout.command_row,&mut layout.command_toggle,&mut layout.bookmarks_row,&mut layout.bookmarks_title,&mut layout.bookmark_overflow,&mut layout.bookmark_splitter,&mut layout.tree,&mut layout.splitter,&mut layout.browser,
@@ -740,7 +746,7 @@ mod tests {
     static DEFAULT_COMMAND_BAR: CommandBarPreferences = CommandBarPreferences { visible: true, hidden_items: Vec::new(), custom: Vec::new() };
 
     fn input(width: i32, tabs: usize, active: usize, dpi: u32) -> ChromeInput<'static> {
-        ChromeInput { tab_placement:zsdesk_core::model::explorer::TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,width, height: 800, dpi, caption_width: scale(138, dpi), caption_button: None,
+        ChromeInput { tab_placement:zsdesk_core::model::explorer::TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,width, height: 800, dpi, caption_width: scale(138, dpi), caption_button: None,
             tab_count: tabs, active_tab: active, show_tab_list:true, show_tree: true, tree_width: scale(220, dpi), show_bookmarks: true,bookmarks_on_right:false,bookmark_dropdown:false,bookmarks_width:scale(210,dpi),
             command_bar: &DEFAULT_COMMAND_BAR, status_bar: true, bookmark_widths: &[], custom_command_widths: &[], search_panel_open: false, quick_scope: false, search_apps:false }
     }
@@ -800,6 +806,10 @@ mod tests {
         for dpi in [96,144,192]{for placement in [TabPlacement::Left,TabPlacement::Right]{for width in [120,210,420,i32::MAX]{
             let base=ChromeInput{tab_placement:placement,side_tabs_width:width,..input(scale(1200,dpi),100,0,dpi)};
             let mut compact=ChromeLayout::new(&base);let regular=ChromeLayout::new(&ChromeInput{side_tabs_compact:false,..base});
+            let dense=ChromeLayout::new(&ChromeInput{dense_side_tabs:true,..base});
+            assert!(dense.tabs.len()>compact.tabs.len());
+            assert!(dense.tabs.iter().all(|s|s.close.y>=s.rect.y && s.close.bottom()<=s.rect.bottom()));
+            assert_eq!(dense.tabs.last().unwrap().rect.bottom(),dense.new_tab.y);
             assert_eq!(compact.tab_panel.width,scale(width.clamp(120,420),dpi));
             assert!(compact.tabs.len()>regular.tabs.len());assert!(compact.browser.width>0);
             assert_eq!(compact.hit(compact.tab_splitter.x,compact.tab_splitter.y+10),Hit::TabSplitter);

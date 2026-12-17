@@ -37,6 +37,7 @@ mod search_panel;
 mod integrated_search;
 pub(crate) mod startup_settings;
 mod context_menu;
+mod navigation_menu;
 mod context_manager;
 #[cfg(test)]mod context_menu_regression;
 #[cfg(test)]mod session_regression;
@@ -49,6 +50,7 @@ mod mouse_gestures;
 mod wheel_input;
 mod side_tabs;
 mod folder_sizes;
+pub(crate) mod space_audit;
 mod view_memory;
 mod shell_registration;
 mod deferred_selection;
@@ -121,6 +123,9 @@ const TIMER_MESSAGE: usize = 2;
 const TIMER_SEARCH: usize = 3;
 const TIMER_FAST_SEARCH:usize=4;
 const TIMER_PLACEMENT:usize=9;
+const TIMER_NAV_SAVE:usize=0x5b35;
+const TIMER_NAV_TREE:usize=0x5b36;
+const TIMER_NAME_FIT:usize=0x5b39;
 const TIMER_FOLDER_SIZES:usize=10;
 const WM_FAST_SEARCH:u32=WM_APP+43;
 const WM_DIAGNOSTIC:u32=WM_APP+44;
@@ -420,7 +425,19 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
             if let Some(action) = keyboard::resolve(msg.wParam.0 as u16, modifiers, true, editing) {
                 let loading=slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|state|state.file_input_loading(msg.hwnd)));
                 if loading{if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(zsdesk_core::i18n::text("文件夹正在加载，请完成后再操作").into());}}continue;}
-                let view = slot.try_borrow().ok().and_then(|s| s.as_ref().and_then(|s| s.keyboard_view(&msg, true)));
+                let view = slot.try_borrow().ok().and_then(|s| s.as_ref().and_then(|s| {
+                    s.keyboard_view(&msg,true).or_else(||{
+                        // After Alt+Tab or taskbar activation DefView may leave
+                        // focus on its host. Only copy can use this fallback.
+                        if action != keyboard::FileShortcut::Copy || s.picker.is_some() ||
+                            s.pending.is_some() || s.queued.is_some() || s.shown_tab!=Some(s.session.active_tab().id) ||
+                            unsafe{GetForegroundWindow()}!=s.hwnd || unsafe{GetAncestor(msg.hwnd,GA_ROOT)}!=s.hwnd ||
+                            s.tree.as_ref().is_some_and(|tree|tree.hwnd()==msg.hwnd || unsafe{IsChild(tree.hwnd(),msg.hwnd)}.as_bool()) || s.columns.owns(msg.hwnd) {return None;}
+                        let browser=s.browser.as_ref()?;
+                        if browser.status().selected==0{return None;}
+                        unsafe{browser.current_view().ok()}
+                    })
+                }));
                 if let Some(view) = view {
                     // Shell verbs can enter COM/modal loops: release the state borrow first.
                     let outcome = keyboard::execute_message(&view, hwnd, action, &msg);
@@ -437,10 +454,19 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
         if (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) && !editing {
             let view = slot.try_borrow().ok().and_then(|s| s.as_ref().and_then(|s| s.keyboard_view(&msg, false)));
             if let Some(view) = view {
-                if unsafe { view.TranslateAccelerator(&msg) } == windows::core::HRESULT(0) { continue; }
-                if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_BACK.0 as usize && !modifiers.control && !modifiers.shift && !modifiers.alt {
-                    post(hwnd, WM_ACTION, Command::Back.id() as usize, 0); continue;
+                if plain_key && msg.wParam.0==VK_BACK.0 as usize {
+                    // Avoid DefView's implicit browse followed by a second history action.
+                    if let Ok(guard)=slot.try_borrow(){if let Some(state)=guard.as_ref(){
+                        if state.pending.is_none() && state.queued.is_none() {
+                            let command=if state.session.active_tab().can_go_back(){Command::Back}else{Command::Up};
+                            state.queue_pane_action(state.browser_source,command.id() as usize);
+                        }
+                    }}
+                    continue;
                 }
+                if plain_key && msg.wParam.0==VK_RETURN.0 as usize
+                    && slot.try_borrow().is_ok_and(|s|s.as_ref().is_some_and(|s|s.pending.is_some()||s.queued.is_some())) { continue; }
+                if unsafe { view.TranslateAccelerator(&msg) } == windows::core::HRESULT(0) { continue; }
             }
         }
         unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -592,6 +618,7 @@ struct WindowState {
     queued: Option<NavigationRequest>,
     shown_tab: Option<u64>,
     closed_tabs: Vec<ExplorerTab>,
+    recent_tabs: Vec<u64>,
     status: String,
     launch_selection: Option<std::ffi::OsString>,
     open_inbox: std::collections::VecDeque<crate::instance::OpenRequest>,
@@ -640,7 +667,7 @@ impl WindowState {
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
             icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), bookmark_measurements:HashMap::new(), bookmark_job:None, custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
-            pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(), status: String::new(),
+            pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(),recent_tabs:Vec::new(), status: String::new(),
             launch_selection, open_inbox:Default::default(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
             browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
             fast_reset_pending:false,fast_clearing:None,fast_restore:None,
@@ -657,6 +684,7 @@ impl WindowState {
     unsafe fn create(&mut self, hwnd: HWND) -> Result<()> {
         diagnostics::initialize();diagnostics::record("window","create",None);
         zsdesk_windows::shell::set_open_archives_externally(self.session.ui.archives_open_externally);
+        zsdesk_windows::shell::file_transfer::configure_fast_operations(self.session.ui.fast_move,self.session.ui.fast_delete);
         self.hwnd = hwnd;
         self.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         listary::initialize(hwnd)?;
@@ -689,6 +717,7 @@ impl WindowState {
         if let Some(browser)=&self.browser{browser.set_context_menu_options(crate::context_preferences::native(&self.session.ui.context_menu));}
         if self.session.ui.show_tree && self.picker.is_none(){
             self.tree=unsafe{NamespaceTreeHost::create_with_options(hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())}.ok();
+            if let Some(tree)=&self.tree{navigation_menu::attach(self.hwnd,tree,&self.config_path);}
         }
         self.theme_children();
         self.position_children();
@@ -791,7 +820,7 @@ impl WindowState {
             search_panel_open:self.search_panel.open,quick_scope:self.session.ui.search_switch_scope,
             search_apps:self.session.ui.search_applications && self.search_controls().scope.is_none(),
             tab_placement:self.session.ui.tab_placement,
-            side_tabs_width:self.session.ui.side_tabs_width,side_tabs_compact:self.session.ui.side_tabs_compact,
+            side_tabs_width:self.session.ui.side_tabs_width,side_tabs_compact:self.session.ui.side_tabs_compact,dense_side_tabs:self.session.ui.dense_side_tabs,
             width, height, dpi:self.interface_dpi(), caption_width: self.caption_width(),
             caption_button: self.caption_buttons().map(|r|r[0]), command_bar: &self.session.ui.command_bar,
             tab_count: self.session.tabs.len(), active_tab: self.session.active_tab,
@@ -976,6 +1005,12 @@ impl WindowState {
         let _ = unsafe { InvalidateRect(Some(self.hwnd), Some(&rect), false) };
     }
 
+    fn schedule_name_fit(&self){
+        if self.session.ui.auto_name_width && self.picker.is_none(){
+            unsafe{SetTimer(Some(self.hwnd),TIMER_NAME_FIT,260,None);}
+        }
+    }
+
     fn keyboard_view(&self, msg: &MSG, allow_chrome: bool) -> Option<windows::Win32::UI::Shell::IShellView> {
         if self.pending.is_some() { return None; }
         let browser = self.browser.as_ref()?;
@@ -1020,6 +1055,7 @@ impl WindowState {
     }
 
     fn save(&mut self) {
+        let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_SAVE)};
         if let Err(e) = self.try_save() {
             self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e));
         }
@@ -1100,6 +1136,7 @@ impl WindowState {
         if let Some(mut registry)=self.shell_registry.take(){registry.stop();}
         pane_input::discard(self.hwnd);
         diagnostics::record("window","close",None);diagnostics::close(self.hwnd);
+        navigation_menu::cancel(self.hwnd);
         context_menu::destroy(self.hwnd);
         self.bookmark_job=None;
         self.folder_sizes.cancel();
@@ -1280,6 +1317,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
     }
     if msg==WM_APPCOMMAND&&mouse_navigation::app_command(hwnd,wp,lp){return LRESULT(1);}
+    if msg==WM_TIMER&&wp.0==navigation_menu::TIMER{navigation_menu::poll(hwnd);return LRESULT(0);}
     if msg == WM_TIMER && wp.0 == context_menu::click::TIMER {
         context_menu::click::poll(hwnd);
         return LRESULT(0);
@@ -1292,7 +1330,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
     if msg==WM_TIMER&&wp.0==context_menu::TIMER{context_menu::poll(hwnd);return LRESULT(0);}
     if msg==WM_TIMER&&wp.0==context_menu::PREWARM_TIMER{context_menu::prewarm(hwnd);return LRESULT(0);}
-    if msg!=0&&msg==crate::context_menu_process::progress_message(){context_menu::poll(hwnd);return LRESULT(0);}
+    if msg!=0&&msg==crate::context_menu_process::progress_message(){navigation_menu::poll(hwnd);context_menu::poll(hwnd);return LRESULT(0);}
     if msg == WM_NCHITTEST {
         if let Some(hit)=caption_hit(hwnd,POINT{x:x_lparam(lp.0),y:y_lparam(lp.0)}){return LRESULT(hit as isize);}
         if window_actions::fullscreen(hwnd) { return LRESULT(HTCLIENT as isize); }
@@ -1681,7 +1719,7 @@ impl WindowState {
                 let activation = (wp.0 & 0xFFFF) as u32;
                 let active = activation != WA_INACTIVE;
                 if active {
-                    if let Ok(saved)=storage::load(&self.config_path) {
+                    if let Some(saved)=self.picker.is_none().then(||storage::load(&self.config_path).ok()).flatten() {
                         self.sync_tree_input(&saved.ui);
                         self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
                         self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
@@ -1703,8 +1741,9 @@ impl WindowState {
                 self.invalidate_rect(self.layout.strip);
                 if activation == WA_ACTIVE {
                     let target = self.last_focus;
-                    if self.owns_live_focus(target) { let _ = unsafe { SetFocus(Some(target)) }; }
-                    else if let Some(b) = &self.browser { unsafe { b.focus(); } }
+                    if self.owns_live_focus(target) {
+                        let _ = unsafe { SetFocus(Some(target)) };
+                    } else if let Some(b) = &self.browser { unsafe { b.focus(); } }
                 }
                 return Some(LRESULT(0));
             }
@@ -1729,6 +1768,32 @@ impl WindowState {
                     }
                 }
                 if wp.0==rename_follow::TIMER{self.poll_rename_follow();}
+                if wp.0==TIMER_NAV_SAVE {
+                    let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_SAVE)};
+                    if !self.destroyed { self.save(); }
+                }
+                if wp.0==TIMER_NAME_FIT {
+                    let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAME_FIT)};
+                    if self.session.ui.auto_name_width && self.picker.is_none(){
+                        if self.pending.is_none() && self.queued.is_none(){
+                            if let Some(b)=&self.browser{b.fit_name_column(self.font);}
+                        }
+                        if self.session.ui.dual_pane && self.other_pane.ready_for_columns(){
+                            if let Some(b)=&self.other_pane.browser{b.fit_name_column(self.font);}
+                        }
+                    }
+                }
+                if wp.0==TIMER_NAV_TREE {
+                    let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};
+                    if self.pending.is_none() && self.queued.is_none() && self.picker.is_none() && self.session.ui.show_tree {
+                        if let Some(tree)=&self.tree {
+                            let current=self.current_location();
+                            if !matches!(current,ShellLocation::Search{..}) {
+                                unsafe{tree.select_location_with_policy(current,self.navigation_auto_expand());}
+                            }
+                        }
+                    }
+                }
                 if wp.0==TIMER_PLACEMENT{let _=unsafe{KillTimer(Some(self.hwnd),TIMER_PLACEMENT)};self.remember_placement();self.save();}
                 if wp.0 == TIMER_PAINT_IDLE {
                     let _=unsafe{KillTimer(Some(self.hwnd),TIMER_PAINT_IDLE)};
@@ -1838,7 +1903,8 @@ impl WindowState {
             pane_input::MESSAGE => self.receive_pane_input(wp.0),
             WM_SHELL_NAVIGATED => if lp.0 != 0 { unsafe { self.navigation_completed(*Box::from_raw(lp.0 as *mut ShellLocation)); } context_menu::schedule_prewarm(self.hwnd); },
             WM_SHELL_FOLDER_INVOKED => if lp.0 != 0 { unsafe { self.open_folder(*Box::from_raw(lp.0 as *mut ShellLocation), FolderSource::Files); } },
-            WM_SHELL_NAVIGATION_FAILED => unsafe { self.navigation_failed() },
+            WM_SHELL_NAVIGATION_FAILED if self.pending.is_some() => unsafe { self.navigation_failed() },
+            WM_SHELL_NAVIGATION_FAILED => {},
             WM_SHELL_SELECTION_CHANGED => { unsafe { acknowledge_selection_changed(lp.0); } self.columns.preview_file=None;self.refresh_color();self.refresh_status();self.picker_selection_changed(); }
             zsdesk_windows::shell::WM_SHELL_PICKER_ACCEPT=>self.picker_accept_view(),
             WM_TREE_NAVIGATE => if lp.0 != 0 {
@@ -1919,6 +1985,12 @@ impl ChromeDrop {
 impl DropHandler for ChromeDrop {
     fn enter(&self, data: &windows::Win32::System::Com::IDataObject, _keys: u32, point: POINT, _allowed: DROPEFFECT) -> DROPEFFECT {
         self.accepted.set(has_hdrop(data));
+        if self.accepted.get()&&self.zone(point).is_some(){
+            let root=HWND(self.hwnd as *mut _);
+            if unsafe{GetAncestor(WindowFromPoint(point),GA_ROOT)==root&&IsWindowEnabled(root).as_bool()}{
+                let _=unsafe{SetWindowPos(root,Some(HWND_TOP),0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)};
+            }
+        }
         self.over(0, point, DROPEFFECT_LINK)
     }
     fn over(&self, _keys: u32, point: POINT, _allowed: DROPEFFECT) -> DROPEFFECT {

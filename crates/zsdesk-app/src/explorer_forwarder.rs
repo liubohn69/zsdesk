@@ -27,17 +27,39 @@ pub(crate) fn run_guard_if_requested() -> Option<Result<()>> {
 
 static SYSTEM_SELECTIONS:std::sync::Mutex<Vec<(PathBuf,Instant)>>=std::sync::Mutex::new(Vec::new());
 pub(crate) fn show_start_pin_target(pidls:&[Vec<u8>],completed:impl FnOnce(Result<()>)+Send+'static)->Result<()>{
-    ensure!(pidls.len()==1,"需要选中一个文件夹");
+    pin_target(pidls,false,move|r|completed(r.map(|_|())))
+}
+pub(crate) fn pin_target(pidls:&[Vec<u8>],taskbar:bool,completed:impl FnOnce(Result<String>)+Send+'static)->Result<()>{
+    ensure!(pidls.len()==1,"需要选中一个文件夹或程序");
     let paths=zsdesk_windows::shell::file_transfer::paths_from_pidls(pidls)?;
     let path=paths.into_iter().next().context("固定目标已改变")?;
-    thread::Builder::new().name("zsdesk-start-folder".into()).spawn(move||completed(open_system_pin_folder(&path)))?;
+    thread::Builder::new().name("zsdesk-shell-pin".into()).spawn(move||completed(open_system_pin_folder(&path,taskbar)))?;
     Ok(())
 }
-fn open_system_pin_folder(path:&Path)->Result<()>{
+
+fn pin_label(label:&str,taskbar:bool)->Option<bool>{
+    let lower=label.split('\t').next()?.split("(&").next()?.replace(['&','“','”','「','」','"',' '],"").to_lowercase();
+    match (taskbar,lower.as_str()){
+        (true,"固定到任务栏"|"pintotaskbar")|(false,"固定到开始"|"固定到开始屏幕"|"固定到开始菜单"|"pintostart")=>Some(false),
+        (true,"从任务栏取消固定"|"unpinfromtaskbar")|(false,"从开始取消固定"|"从开始屏幕取消固定"|"从开始菜单取消固定"|"unpinfromstart")=>Some(true),
+        _=>None,
+    }
+}
+fn pin_verb(item:&windows::Win32::UI::Shell::FolderItem,taskbar:bool)->Option<(bool,windows::Win32::UI::Shell::FolderItemVerb)>{
+    let verbs=unsafe{item.Verbs()}.ok()?;
+    for index in 0..unsafe{verbs.Count()}.ok()?.clamp(0,256){
+        let Ok(v)=(unsafe{verbs.Item(&VARIANT::from(index))})else{continue;};
+        let Ok(label)=(unsafe{v.Name()})else{continue;};
+        if let Some(pinned)=pin_label(&label.to_string(),taskbar){return Some((pinned,v));}
+    }
+    None
+}
+fn open_system_pin_folder(path:&Path,taskbar:bool)->Result<String>{
     use std::os::windows::ffi::OsStrExt;
     use windows::{core::BSTR,Win32::{Foundation::VARIANT_TRUE,System::{Com::{CoAllowSetForegroundWindow,IDispatch},Variant::InitVariantFromBuffer},
         UI::Shell::{ShellBrowserWindow,SVSI_SELECT,SVSI_FOCUSED,SVSI_ENSUREVISIBLE,SVSI_DESELECTOTHERS}}};
-    ensure!(path.is_dir(),"固定目标已改变");
+    let program=path.extension().is_some_and(|s|s.eq_ignore_ascii_case("exe"))&&path.is_file();
+    ensure!(program||(!taskbar&&path.is_dir()),"固定目标已改变");
     let parent=path.parent().context("无法打开父目录")?;
     let name=BSTR::from_wide(&path.file_name().context("固定目标已改变")?.encode_wide().collect::<Vec<_>>());
     unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)}.ok()?;
@@ -48,7 +70,7 @@ fn open_system_pin_folder(path:&Path)->Result<()>{
     // Open a dedicated system browser. The default folder/reveal registration
     // can point straight back to this file manager.
     let folder=unsafe{InitVariantFromBuffer(pidl.as_ptr().cast(),u32::try_from(pidl.len())?)}?;
-    let prepare=(||->Result<()>{
+    let prepare=(||->Result<Option<String>>{
         // The out-of-process Shell proxy requires valid pointers for the
         // optional VARIANT arguments, including when their value is VT_EMPTY.
         let empty=VARIANT::default();
@@ -60,6 +82,21 @@ fn open_system_pin_folder(path:&Path)->Result<()>{
                     if unsafe{current.Self_().and_then(|i|i.Path())}.is_ok_and(|p|same_path(Path::new(&p.to_string()),parent)){
                         let item=unsafe{current.ParseName(&name)}?;
                         ensure!(same_path(Path::new(&unsafe{item.Path()}?.to_string()),path),"固定目标已改变");
+                        // Ask Explorer's own item for a supported command. Do not treat
+                        // a successful Invoke as confirmation, or toggle a pre-existing pin.
+                        if let Some((pinned,verb))=pin_verb(&item,taskbar) {
+                            if pinned {return Ok(Some(zsdesk_core::i18n::text("此项目已固定").to_owned()));}
+                            if unsafe{verb.DoIt()}.is_ok(){
+                                for _ in 0..6 {
+                                    thread::sleep(Duration::from_millis(110));
+                                    if let Ok(fresh)=unsafe{current.ParseName(&name)}{
+                                        if pin_verb(&fresh,taskbar).is_some_and(|(pinned,_)|pinned){
+                                            return Ok(Some(zsdesk_core::i18n::text(if taskbar{"已固定到任务栏"}else{"已固定到开始菜单"}).to_owned()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let item=VARIANT::from(item.cast::<IDispatch>()?);
                         unsafe{view.SelectItem(&item,SVSI_SELECT.0|SVSI_FOCUSED.0|SVSI_ENSUREVISIBLE.0|SVSI_DESELECTOTHERS.0)}?;
                         break;
@@ -69,9 +106,13 @@ fn open_system_pin_folder(path:&Path)->Result<()>{
             ensure!(Instant::now()<deadline,"系统资源管理器未能打开目标目录");
             thread::sleep(Duration::from_millis(30));
         }
-        Ok(())
+        Ok(None)
     })();
-    if let Err(error)=prepare{let _=unsafe{browser.Quit()};return Err(error);}
+    match prepare{
+        Ok(Some(text))=>{let _=unsafe{browser.Quit()};return Ok(text);}
+        Err(error)=>{let _=unsafe{browser.Quit()};return Err(error);}
+        Ok(None)=>{}
+    }
     {
         let mut selections=SYSTEM_SELECTIONS.lock().unwrap_or_else(|e|e.into_inner());
         selections.retain(|(_,at)|at.elapsed()<Duration::from_secs(10));
@@ -79,7 +120,8 @@ fn open_system_pin_folder(path:&Path)->Result<()>{
         selections.push((path.to_owned(),Instant::now()));
     }
     if let Err(error)=unsafe{browser.SetVisible(VARIANT_TRUE)}{let _=unsafe{browser.Quit()};return Err(error.into());}
-    Ok(())
+    Ok(zsdesk_core::i18n::text(if taskbar{"未能确认固定。已在系统资源管理器中选中程序，请右键确认“固定到任务栏”。"}
+       else{"未能确认固定。已在系统资源管理器中选中目标，请右键确认“固定到开始”。"}).to_owned())
 }
 fn explicit_system_selection(s:&Snapshot)->bool{
     let mut selections=SYSTEM_SELECTIONS.lock().unwrap_or_else(|e|e.into_inner());
@@ -403,8 +445,8 @@ fn activate_from_source(profile:&Path,snapshot:&Snapshot,target:HWND,launched:&m
 }
 fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candidate:&mut Candidate,snapshot:&Snapshot)->Result<()>{
     if !candidate.hidden || candidate.committed {
-        // Visibility is acquired by the independent reader immediately after
-        // creation, before this thread enters any Shell COM call.
+        // Only a supported snapshot followed by the guard acknowledgement
+        // grants permission to navigate or close a source window.
         return Ok(());
     }
     ensure!(guard.active(&candidate.lease),"来源窗口隐藏租约已结束");
@@ -526,6 +568,7 @@ impl Bridge{
                             Event::Closed{lease}=>{candidates.remove(&lease);forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));},
                             Event::Restored{lease,reason}=>{
                                 let Some(candidate)=candidates.remove(&lease) else { continue; };
+                                if !candidate.hidden { continue; }
                                 let stage=match candidate {
                                     c if c.committed=>"waiting-for-source-close",
                                     c if c.confirmed=>"observing-late-selection",
@@ -547,7 +590,7 @@ impl Bridge{
                         // notifications create bounded work only for new HWNDs.
                         if !candidates.is_empty(){
                             if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
-                            let requested:HashSet<_>=candidates.values().filter(|c|c.hidden && !c.committed && guard.active(&c.lease))
+                            let requested:HashSet<_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
                                 .map(|candidate|candidate.lease.identity.window).collect();
                             if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
                                 Ok(batch)=>{
@@ -556,6 +599,14 @@ impl Bridge{
                                         if !requested.contains(&candidate.lease.identity.window)||!guard.active(&candidate.lease){continue;}
                                         if batch.multiple.contains(&candidate.lease.identity.window){cancel.push((*id,"多标签系统窗口保持独立".to_owned()));continue;}
                                         if let Some(snapshot)=batch.views.iter().find(|view|view.window.0 as isize==candidate.lease.identity.window){
+                                            if !candidate.hidden {
+                                                // A successful snapshot identifies a supported folder.
+                                                // Wait for the guard's acknowledgement before dispatch.
+                                                if snapshot.pid==candidate.lease.identity.pid && supported_source(&snapshot.folder,&snapshot.selected) {
+                                                    let _=guard.hide_supported(*id);
+                                                }
+                                                continue;
+                                            }
                                             if let Err(error)=update_candidate(&profile,guard,&mut dispatch,candidate,snapshot){cancel.push((*id,format!("{error:#}")));}
                                         }else{
                                             // A single busy enumeration breaks continuous stability.
@@ -575,7 +626,7 @@ impl Bridge{
                 // Each pass crosses process boundaries. Once a folder is
                 // confirmed we only need to catch a late /select, not poll at 200 Hz.
                 let interval = if candidates.is_empty() { 25 }
-                    else if candidates.values().all(|c| c.confirmed || c.committed) { 80 }
+                    else if candidates.values().all(|c| !c.hidden || c.confirmed || c.committed) { 80 }
                     else { 20 };
                 thread::sleep(Duration::from_millis(interval));
             }
@@ -622,6 +673,12 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
         assert!(!forwarding_policy(false,false,true,true));
         assert!(forwarding_policy(true,false,true,false));
         assert!(!forwarding_policy(true,true,false,true));
+    }
+    #[test]fn control_panel_and_network_connections_never_authorize_hiding(){
+        for value in ["::{26EE0668-A00A-44D7-9371-BEB064C98683}", "::{7007ACC7-3202-11D1-AAD2-00805FC1270E}", "shell:ControlPanelFolder"] {
+            assert!(!supported_source(Path::new(value), &[]));
+        }
+        assert!(supported_source(Path::new(r"C:\temp"), &[]));
     }
     #[test]fn late_selection_wait_is_bounded_and_does_not_renew_the_visibility_lease(){
         assert!(!can_deliver(100,1899,false));assert!(can_deliver(100,1900,false));
@@ -705,4 +762,13 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
         let value=serde_json::json!({"state":"passed","folder":snapshot.folder,"selected":selection,"navigation_confirmed":true,"source_closed":true});
         std::fs::write(output.join("forwarding.current.json"),serde_json::to_vec_pretty(&value)?)?;println!("{value}");Ok(())
     }
+}
+
+#[test]fn pin_status_never_invokes_an_inverse_or_quick_access_action(){
+    assert_eq!(pin_label("固定到“开始”(&P)",false),Some(false));
+    assert_eq!(pin_label("从“开始”屏幕取消固定(&U)",false),Some(true));
+    assert_eq!(pin_label("从任务栏取消固定(&K)",true),Some(true));
+    assert_eq!(pin_label("Pin to &taskbar",true),Some(false));
+    assert_eq!(pin_label("固定到快速访问",false),None);
+    assert_eq!(pin_label("固定到任务栏",false),None);
 }

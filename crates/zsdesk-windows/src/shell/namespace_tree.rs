@@ -55,6 +55,7 @@ use super::{
     shell_item::{location_from_shell_item, shell_item},
 };
 
+#[path="quick_pins.rs"]mod quick_pins;
 const S_FALSE: HRESULT = HRESULT(1);
 const SYNC_TIMER:usize=0x5a53_5359;
 const QUICK_ACCESS:&str="shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
@@ -242,7 +243,7 @@ impl NamespaceTreeHost {
 
         let syncing=Rc::new(Cell::new(0));
         let last_location=Rc::new(RefCell::new(None));
-        let pending_sync=Rc::new(PendingTreeSync{tree:tree.clone(),hwnd,native_tree:Cell::new(HWND::default()),syncing:syncing.clone(),
+        let pending_sync=Rc::new(PendingTreeSync{pins:Default::default(),tree:tree.clone(),hwnd,native_tree:Cell::new(HWND::default()),syncing:syncing.clone(),
             generation:Rc::new(Cell::new(0)),request:RefCell::new(None),last_location:last_location.clone()});
         let events: INameSpaceTreeControlEvents = TreeEvents { hwnd: parent.0 as isize, syncing: syncing.clone(),pending_sync:Rc::downgrade(&pending_sync) }.into();
         let advise_cookie = unsafe { tree.TreeAdvise(&events)? };
@@ -284,6 +285,16 @@ impl NamespaceTreeHost {
         else{unsafe{let _=RemovePropW(view,key);}}
     }
     pub fn hwnd(&self) -> HWND { self.hwnd }
+    /// Borrow the live Shell tree on its owning STA for navigation context menus.
+    /// The menu handler must use the clicked Shell item, never the file view's selection.
+    pub fn menu_control(&self) -> Option<(HWND, INameSpaceTreeControl)> {
+        Some((self.tree_view()?, self.tree.clone()))
+    }
+    pub fn enable_quick_order(&self,profile:&std::path::Path){
+        if self.quick_access.is_some(){
+            self.pending_sync.pins.attach(self.pending_sync.native_tree.get(),profile.with_file_name("quick-access-order.json"));
+        }
+    }
 
     pub fn libraries_preference_changed(&self, preference: Option<bool>) -> bool { self.libraries_visible != preference.unwrap_or_else(system_libraries_visible) }
 
@@ -406,7 +417,12 @@ impl NamespaceTreeHost {
     unsafe fn shown_row(&self,item:&IShellItem)->Option<IShellItem> {
         let hint=(SICHINT_CANONICAL.0|SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL.0)as u32;
         let mut row=unsafe {self.tree.GetRootItems().and_then(|items|items.GetItemAt(0))}.ok();
-        for _ in 0..4096 {
+        // Avoid walking a large expanded namespace synchronously for each
+        // navigation. An exposed target can be selected directly.
+        if unsafe { self.item_is_exposed(item) } {return Some(item.clone());}
+        let deadline=Instant::now()+Duration::from_millis(12);
+        for _ in 0..192 {
+            if Instant::now()>=deadline {break;}
             let current=row?;
             if unsafe {current.Compare(item,hint)}.is_ok_and(|order|order==0){return Some(current);}
             row=unsafe {self.tree.GetNextItem(&current,NSTCGNI_NEXTVISIBLE)}.ok();
@@ -426,6 +442,7 @@ impl NamespaceTreeHost {
             self.tree.RemoveRoot(item)?;
             self.tree.InsertRoot(0, item, navigation_enum_flags(), style as u32, &self._filter)?;
         }
+        self.pending_sync.pins.refresh(self.pending_sync.native_tree.get());
         let previous = self.last_location.borrow().clone();
         if let Some(row) = previous.as_ref().and_then(|current| unsafe { self.shown_row(current) }) {
             unsafe { self.select_exposed(&row); }
@@ -494,6 +511,7 @@ struct TreeSyncRequest {
 }
 
 struct PendingTreeSync {
+    pins:quick_pins::Pins,
     tree:INameSpaceTreeControl,
     hwnd:HWND,
     native_tree:Cell<HWND>,
@@ -575,6 +593,7 @@ unsafe extern "system" fn tree_sync_timer(hwnd:HWND,_message:u32,id:usize,_time:
 unsafe extern "system" fn tree_sync_subclass(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM,id:usize,reference:usize)->LRESULT {
     let pending=PENDING_SYNCS.with(|pending|pending.borrow().get(&(reference as isize)).and_then(Weak::upgrade));
     if let Some(pending)=pending.filter(|pending|pending.native_tree.get()==hwnd) {
+        if let Some(value)=pending.pins.message(hwnd,message,wp,lp){return value;}
         // Native SetItemState collapse does not consistently raise the namespace
         // state-changing event. Observe the underlying TreeView command instead.
         // TVE_TOGGLE also contains COLLAPSE's bit and represents a user decision.

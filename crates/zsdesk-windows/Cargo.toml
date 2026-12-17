@@ -11,6 +11,7 @@ menu-visual-qa = []
 native-test-fixtures = []
 
 [dependencies]
+zsui = { path = "../../../zsui", default-features = false, features = ["button", "icon", "menu-flyout"] }
 anyhow.workspace = true
 zsdesk-core = { path = "../zsdesk-core" }
 zsdesk-platform = { path = "../zsdesk-platform" }

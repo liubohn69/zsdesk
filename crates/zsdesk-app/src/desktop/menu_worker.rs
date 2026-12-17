@@ -23,13 +23,13 @@ pub(super) struct Request{
     pub fence:u64,pub owner:isize,pub point:POINT,pub profile:PathBuf,pub items:Vec<MenuItemSpec>,pub target:Target,pub extended:bool,
     pub generation:u64,pub queued:Instant,pub input_started:Instant,pub ui_thread:u32,pub foreground:isize,
     pub mode:crate::context_menu_process::Mode,
-    pub highlight:Option<u64>,
+    pub highlight:Option<u64>,pub full_menu:bool,
     pub layout:Option<zsdesk_core::model::explorer::ShellViewState>,
     #[cfg(test)] pub probe:Option<Probe>,
 }
 impl Request{
     pub fn new(fence:u64,owner:HWND,point:POINT,profile:PathBuf,items:Vec<MenuItemSpec>,target:Target,extended:bool)->Self{
-        let now=Instant::now();Self{fence,owner:owner.0 as isize,point,profile,items,target,extended,generation:0,queued:now,input_started:now,ui_thread:unsafe{GetCurrentThreadId()},foreground:unsafe{GetForegroundWindow()}.0 as isize,mode:crate::context_menu_process::Mode::More,highlight:None,layout:None,#[cfg(test)]probe:None}
+        let now=Instant::now();Self{fence,owner:owner.0 as isize,point,profile,items,target,extended,generation:0,queued:now,input_started:now,ui_thread:unsafe{GetCurrentThreadId()},foreground:unsafe{GetForegroundWindow()}.0 as isize,mode:crate::context_menu_process::Mode::More,highlight:None,full_menu:false,layout:None,#[cfg(test)]probe:None}
     }
 }
 #[derive(Clone,Debug,Default,serde::Serialize)]
@@ -55,7 +55,7 @@ pub(super) enum Event{
     Validate{request:Request,before_invoke:bool,answer:ValidationAnswer},
     Finished{request:Request,ids:Vec<String>,outcome:Result<MenuOutcome,(i32,String)>,timing:Timing,effects:MenuEffects},
 }
-#[derive(Default)]pub(super) struct MenuEffects{pub created:Vec<zsdesk_windows::shell::new_menu::CreatedItem>,pub layout:Option<zsdesk_core::model::explorer::ShellViewState>,pub sort_changed:bool}
+#[derive(Default)]pub(super) struct MenuEffects{pub quick:Option<Vec<String>>,pub created:Vec<zsdesk_windows::shell::new_menu::CreatedItem>,pub layout:Option<zsdesk_core::model::explorer::ShellViewState>,pub sort_changed:bool}
 struct Shared{
     pending:Mutex<Option<Request>>,events:Mutex<VecDeque<Event>>,stop:AtomicBool,generation:AtomicU64,window:AtomicIsize,
     destination:isize,failure:Mutex<Option<(i32,String)>>,
@@ -163,6 +163,7 @@ impl MenuPolicyCache{
         }
         #[cfg(test)]{self.reads+=1;}
         let loaded=crate::storage::load(profile).map(|session| {
+            zsdesk_windows::shell::file_transfer::configure_fast_operations(session.ui.fast_move,session.ui.fast_delete);
             let mut options = crate::context_preferences::native(&session.ui.context_menu);
             options.color_scheme = session.ui.appearance.color_scheme;
             options
@@ -260,6 +261,12 @@ fn perform(shared:&Shared,state:&WindowState,owner:HWND,request:&Request,timing:
     let (options,cache_hit)=state.policy.borrow_mut().options(&request.profile);
     timing.settings_cache_hit=cache_hit;
     timing.settings_microseconds=micros(stage.elapsed());let stage=Instant::now();
+    let allow_quick=request.mode==crate::context_menu_process::Mode::More && !request.extended && !request.full_menu;
+    let quick=allow_quick.then(||options.hidden_verbs.clone());
+    if allow_quick && options.quick_first{
+        effects.quick=quick;
+        return Ok(MenuOutcome::Dismissed);
+    }
     let(pidls,folder,intercept,mode)=match &request.target{
         Target::Items{pidls,key}=>(pidls.clone(),None,MenuInterceptions{rename:key.is_some(),open:pidls.len()==1&&key.is_some(),file_actions:pidls.iter().all(|pidl|
             zsdesk_windows::shell::pidl::item_from_pidl(pidl).is_ok_and(|item|unsafe{item.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM)}.is_ok_and(|value|value.0&windows::Win32::System::SystemServices::SFGAO_FILESYSTEM.0!=0)))},request.mode),
@@ -291,7 +298,14 @@ fn perform(shared:&Shared,state:&WindowState,owner:HWND,request:&Request,timing:
         }
         let mut message=MSG::default();for _ in 0..32{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}
             if message.message==WM_QUIT{client.cancel();return Err(error_abort());}unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
-        client.wait_for_progress(100);
+        if allow_quick && request.input_started.elapsed()>=Duration::from_millis(1200)
+            && client.awaiting_first_approval() && foreground_allowed(request.foreground){
+            client.cancel();
+            effects.quick=quick;
+            timing.isolation=client.detailed_timings();
+            return Ok(MenuOutcome::Dismissed);
+        }
+        client.wait_for_progress(50);
     }
 }
 fn run(shared:Arc<Shared>)->windows::core::Result<()>{

@@ -187,7 +187,7 @@ fn key(hwnd:HWND,acc:HACCEL,key:VIRTUAL_KEY,ctrl:bool,shift:bool)->Result<()>{
     unsafe{SetKeyboardState(&original)?;}
     ensure!(handled,"key {} was not bound",key.0);pump(100);Ok(())
 }
-fn side_tab_controls(slot:&Slot,hwnd:HWND)->Result<()>{
+pub(super) fn side_tab_controls(slot:&Slot,hwnd:HWND)->Result<()>{
     use zsdesk_core::model::explorer::TabPlacement;
     let original=slot.borrow().as_ref().unwrap().session.clone();
     {let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();let native_view=state.browser.as_ref().unwrap().view_window();
@@ -214,7 +214,10 @@ fn side_tab_controls(slot:&Slot,hwnd:HWND)->Result<()>{
         point_message(WM_LBUTTONDOWN,start);point_message(WM_MOUSEMOVE,end);point_message(WM_LBUTTONUP,end);pump(20);
         {let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();ensure!(state.layout.tabs.last().unwrap().index==79&&state.session.active_tab==0,"scroll thumb did not reach final tab independently");
             unsafe{state.select_tab(0);}ensure!(state.layout.tabs.first().unwrap().index==0,"selecting the active tab did not reveal it");
-            let compact=state.layout.tabs.len();state.apply_interface_choice("side-tabs-compact");ensure!(state.layout.tabs.len()<compact,"compact density did not change visible capacity");
+            let compact=state.layout.tabs.len();state.apply_interface_choice("side-tabs-dense");
+            ensure!(state.layout.tabs.len()>compact && state.layout.tabs.last().unwrap().rect.bottom()==state.layout.new_tab.y,"dense rows or add button are misplaced");
+            state.apply_interface_choice("side-tabs-normal");ensure!(state.layout.tabs.len()<compact,"compact density did not change visible capacity");
+            state.apply_interface_choice("side-tabs-medium");
             ensure!(state.current_location()==&location&&state.browser.as_ref().unwrap().view_window()==view,"sidebar control rebuilt or navigated native view");}
     }
     {let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();state.session=original;unsafe{state.rebuild_tabs();state.resize();}state.save();}

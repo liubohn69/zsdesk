@@ -78,7 +78,13 @@ fn main() {
         if let Err(error)=result{eprintln!("{error:#}");std::process::exit(1);}return;
     }
     let _lifetime = ApplicationLifetime::new();
-    if let Err(error)=app::run(){
+    let cleanup=std::env::args_os().nth(1).is_some_and(|arg|arg=="--cleanup");
+    let result=if cleanup {
+        let profile=storage::config_path();
+        language::initialize_profile(&profile);
+        window::space_audit::standalone(&profile)
+    } else {app::run()};
+    if let Err(error)=result{
         if app::is_import_cli() || app::is_background_mode() {
             eprintln!("{error:#}");
             std::process::exit(1);

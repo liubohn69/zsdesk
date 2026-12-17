@@ -120,6 +120,7 @@ impl WindowState{
             picker.accept=child(self.hwnd,"BUTTON",picker.options.kind.title(),ACCEPT,BS_DEFPUSHBUTTON as u32,true)?;
             picker.cancel=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("取消"),CANCEL,BS_PUSHBUTTON as u32,true)?;
             picker.original=child(self.hwnd,"BUTTON",zsdesk_core::i18n::text("其他上传方式…"),USE_ORIGINAL,BS_PUSHBUTTON as u32,false)?;
+            crate::utility_panel::themed_actions(self.hwnd,self.dark,ACCEPT as i32,&[ACCEPT as i32,CANCEL as i32,USE_ORIGINAL as i32],&[]);
             for value in &picker.options.types{SendMessageW(picker.filter,CB_ADDSTRING,Some(WPARAM(0)),Some(LPARAM(wide(&value.label).as_ptr()as isize)));}
             SendMessageW(picker.filter,CB_SETCURSEL,Some(WPARAM(picker.options.filter)),Some(LPARAM(0)));
         }Ok(())

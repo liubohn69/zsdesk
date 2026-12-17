@@ -6,6 +6,11 @@ static NEXT_BROWSER_SOURCE: AtomicUsize = AtomicUsize::new(1);
 
 /// Runtime state of the inactive pane. Persisted tabs live in secondary_pane;
 /// bookmarks, settings, next_id and the window frame are deliberately shared.
+impl InactivePane {
+    pub(super) fn ready_for_columns(&self)->bool{
+        self.pending.is_none() && self.queued.is_none() && self.shown_tab.is_some()
+    }
+}
 pub(super) struct InactivePane {
     pub(super) browser: Option<ExplorerBrowserHost>,
     browser_source: usize,
@@ -445,6 +450,9 @@ impl WindowState {
         let other=origin.pane!=self.browser_source;
         let view=if other{self.other_pane.view_hwnd}else{self.view_hwnd};
         if origin.view!=view.0 as isize||!unsafe{IsWindow(Some(view))}.as_bool(){return;}
+        if matches!(completion.operation,zsdesk_windows::shell::file_transfer::Operation::Delete{..}|zsdesk_windows::shell::file_transfer::Operation::NewFolder) {
+            zsdesk_windows::shell::file_transfer::note_edit(view);
+        }
         if other{self.background_pane=true;self.swap_pane_runtime();}
         if self.pending.is_none()&&self.queued.is_none(){
             if let Some(directory)=self.current_location().as_path(){

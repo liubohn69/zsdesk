@@ -892,6 +892,14 @@ impl ICommDlgBrowser_Impl for BrowserSite_Impl {
     fn OnDefaultCommand(&self, view:Ref<IShellView>)->Result<()> {
         let Some(view)=view.as_ref() else{return Err(Error::from_hresult(E_NOINTERFACE));};
         let use_shell_default = || Error::from_hresult(S_FALSE);
+        // DefView calls this for Alt+double-click as well as ordinary opens.
+        // Resolve the verb before following a folder shortcut or entering a picker.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState,VK_MENU};
+        if unsafe { GetKeyState(VK_MENU.0 as i32) } < 0 {
+            let menu=super::menu::ShellMenu::for_view(view,true)?;
+            menu.populate_for_invoke(false)?;
+            return menu.invoke_verb(HWND(self.hwnd as *mut _),"properties",false);
+        }
         let folder_view: IFolderView2 = view.cast().map_err(|_| use_shell_default())?;
         let selection = unsafe { folder_view.GetSelection(false) }.map_err(|_| use_shell_default())?;
         let count = unsafe { selection.GetCount() }.map_err(|_| use_shell_default())?;
@@ -1009,6 +1017,22 @@ impl IExplorerBrowserEvents_Impl for BrowserEvents_Impl {
         &self,
         pidl_folder: *const windows::Win32::UI::Shell::Common::ITEMIDLIST,
     ) -> Result<()> {
+        // A child notification can ask DefView to browse to its parent. A
+        // real Back/Up request already has navigation_pending set by navigate().
+        if !self.navigation_pending.get() && !pidl_folder.is_null() && !self.results_active.get(){
+            if let Some(browser)=self.browser.upgrade(){
+                if let Ok(view)=unsafe{browser.GetCurrentView::<IShellView>()}{
+                    if unsafe{view.GetWindow()}.is_ok_and(super::file_transfer::recent_edit) {
+                        if let (Ok(current),Some(ShellLocation::Path(next)))=(
+                            super::file_transfer::folder_path(&view),unsafe{location_from_pidl(pidl_folder)}) {
+                            if current.parent().is_some_and(|p|p==next)&&current.is_dir(){
+                                return Err(Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let previous=self.drop_registration.borrow_mut().take();drop(previous);
         self.navigation_pending.set(true);
         self.theme_generation.set(self.theme_generation.get().wrapping_add(1));

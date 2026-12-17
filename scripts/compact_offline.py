@@ -118,13 +118,15 @@ def build(payload, work, compiler):
     app=identifier("F","ZSDesk.exe")
     for component,folder,condition,items in [
         ("MenuLinks","MenuDir",'MENUSHORTCUTS <> "0"',[("MainLink","ZSDesk",None)]),
+        ("CleanupLink","MenuDir",'MENUSHORTCUTS <> "0" AND ZSCORE = "1"',[("CleanLink","CLEAN|空间清理",None)]),
         ("FenceLink","MenuDir",'MENUSHORTCUTS <> "0" AND ZSDESKTOP = "1" AND ZSCORE = "1"',[("FencesLink","FENCES|ZSDesk Desktop Fences","--desktop")]),
         ("DesktopLink","DesktopFolder",'DESKTOPICON = "1"',[("DeskLink","ZSDesk",None)])]:
         rows("Component",(component,guid(component),folder,260,condition,component))
         rows("FeatureComponents",("Main",component))
         rows("Registry",(component,1,REGKEY,component,"1",component))
         for key,label,args in items:
-            rows("Shortcut",(key,folder,label,component,"[#"+app+"]",args,None,None,None,None,1,"INSTALLDIR"))
+            target = identifier("F","空间清理.exe") if key=="CleanLink" else app
+            rows("Shortcut",(key,folder,label,component,"[#"+target+"]",args,None,None,None,None,1,"INSTALLDIR"))
     rows("RemoveFile",("CleanMenu","MenuLinks",None,"MenuDir",2))
     rows("CustomAction",("RestoreIntegration",18,app,"--uninstall-integration"))
     rows("InstallExecuteSequence",("RestoreIntegration",'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE',3150))

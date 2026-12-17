@@ -228,6 +228,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             zsdesk_windows::theme::set_dark_frame(hwnd, state.dark);
             zsdesk_windows::theme::theme_control(list, state.dark);
+            crate::utility_panel::themed_actions(hwnd,state.dark,1,&[1,2,233,234],&[]);
             for id in [1, 2, 233, 234, 236] {
                 if let Ok(child) = unsafe { GetDlgItem(Some(hwnd), id) } {
                     zsdesk_windows::theme::theme_control(child, state.dark);

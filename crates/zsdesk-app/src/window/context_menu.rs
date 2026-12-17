@@ -307,7 +307,7 @@ pub(super) fn poll(owner:HWND){
     let created=session.client.take_created();
     let catalog=session.client.take_catalog();
     let created_any=!created.is_empty();
-    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
+    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
         same_selection(&session.view,&session.pidls,&session.folder,&session.background,session.input.as_ref())
             &&current(owner,generation)&&live_source(owner,window,identity)
     }else{true};
@@ -317,6 +317,7 @@ pub(super) fn poll(owner:HWND){
         // and originating pane, not the selection that existed before creation.
         if created_any && session.invocation_authorized && current(owner,generation) && live_source(owner,window,identity)
             && session.input.as_ref().is_none_or(|input| !input.changed()) {
+            file_transfer::note_edit(window);
             for item in created {
                 if item.path.parent().zip(session.folder.as_deref()).is_some_and(|(a,b)|crate::explorer_forwarder::same_path(a,b)) {
                     super::pane_input::post(owner,identity,super::pane_input::Intent::CreatedItem(item));
@@ -351,10 +352,15 @@ pub(super) fn poll(owner:HWND){
             // can select it even after the isolated menu process has exited.
             super::pane_input::post(owner, identity, super::pane_input::Intent::Action(Command::NewFolder.id() as usize));
         }
-        Some(Ok(MenuOutcome::PinInExplorer)) if valid=>{
+        Some(Ok(action @ (MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere))) if valid&&session.pidls.len()==1=>{
+            if let Some(path)=selected_paste_destination(&session.pidls){
+                super::pane_input::post(owner,identity,super::pane_input::Intent::OpenExplicit{path,new_window:action==MenuOutcome::NewWindowHere});
+            }
+        }
+        Some(Ok(action @ (MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar))) if valid=>{
             let owner_id=owner.0 as isize;
-            let result=crate::explorer_forwarder::show_start_pin_target(&session.pidls,move|result|{
-                let text=result.map_or_else(|e|e.to_string(),|()|zsdesk_core::i18n::text("请在系统资源管理器中右键所选文件夹，确认开始菜单固定操作。").to_owned());
+            let result=crate::explorer_forwarder::pin_target(&session.pidls,action==MenuOutcome::PinTaskbar,move|result|{
+                let text=result.unwrap_or_else(|e|format!("固定未完成：{e:#}"));
                 super::pane_input::post(HWND(owner_id as *mut _),identity,super::pane_input::Intent::TransferMessage(text));
             });
             if let Err(e)=result{super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(e.to_string()));}

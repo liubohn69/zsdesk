@@ -332,6 +332,7 @@ fn dark_dialog() -> bool { zsdesk_windows::theme::menus_dark() && !zsdesk_window
 fn theme_dialog(hwnd: HWND, dark: bool, caption: &str, controls: &[i32]) {
     zsdesk_windows::theme::set_dark_frame(hwnd, dark);
     zsdesk_windows::theme::round_corners(hwnd, false);
+    crate::utility_panel::themed_actions(hwnd,dark,1,&[1,2,247],&[252]);
     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide(caption).as_ptr())) };
     for &id in controls {
         if let Ok(control) = unsafe { GetDlgItem(Some(hwnd), id) } { zsdesk_windows::theme::theme_control(control, dark); }

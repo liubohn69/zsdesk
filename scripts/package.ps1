@@ -135,6 +135,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $stage 'CHANGELOG.md')
         Copy-Item -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.txt') -Destination (Join-Path $stage 'THIRD-PARTY-NOTICES.txt')
         if (-not $definition.DesktopOnly) {
+            $launcher=Join-Path (Split-Path -Parent $exe) 'space_cleanup.exe'
+            if (Test-Path -LiteralPath $launcher -PathType Leaf) {
+                Copy-Item -LiteralPath $launcher -Destination (Join-Path $stage '空间清理.exe')
+            } elseif (-not $SkipBuild) { throw 'Missing storage cleanup launcher' }
             $listaryStage=Join-Path $stage 'integrations\listary'
             [IO.Directory]::CreateDirectory($listaryStage) | Out-Null
             $provider=Join-Path $listaryStage 'FileAppPlugins\ZSDesk'
@@ -153,6 +157,8 @@ try {
         }
         $readme=@("ZSDesk $version $($definition.Name) — Windows x64",'',
             '运行 ZSDesk.exe 打开文件管理器；--classic-menu 使用原版菜单。',
+            '空间清理：文件窗口 … → 空间清理，或运行 ZSDesk.exe --cleanup。核对后勾选副本移入回收站。',
+            '快速访问：拖动固定项右侧的图钉可排序，选中固定项也可用 Ctrl+↑ / ↓。顺序保存在当前 ZSDesk 配置中。',
             'Ctrl+F 在主窗口搜索文件；Alt+P 切换预览窗格；空格打开快速预览。',
             'Ctrl+Shift+A 反向选择；地址栏支持 pwsh、powershell、nu 和 nushell。',
             '≡ → 系统集成 → 开机启动与全局快捷键：设置登录常驻及唤起主窗口搜索的全局快捷键。',
@@ -179,6 +185,7 @@ try {
             'File manager: menu → Language. Application text switches immediately.',
             'File names and Windows Shell labels retain their original language.',
             'Run ZSDesk.exe. Ctrl+F searches files; Alt+P toggles the preview pane; Space opens quick preview.',
+            'Run ZSDesk.exe --cleanup for storage cleanup. Drag a pin in Quick access to reorder folders locally.',
             'Network share searches stay within the selected UNC folder or existing mapped network folder.',
             'Settings are preserved during updates. Exit ZSDesk before replacing portable files.',
             'Use portable.flag for a data folder beside the program, or --profile-dir for a separate configuration.',

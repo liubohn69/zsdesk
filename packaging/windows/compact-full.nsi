@@ -1,7 +1,7 @@
 Unicode true
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetCompressorDictSize 32
+SetCompressorDictSize 16
 Name "ZSDesk ${VERSION}"
 OutFile "${OUTPUT}"
 Icon "..\..\crates\zsdesk-app\resources\zsdesk.ico"

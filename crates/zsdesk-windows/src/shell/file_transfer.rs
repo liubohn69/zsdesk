@@ -10,6 +10,9 @@ use windows::{core::{implement,w,Error,HRESULT,Interface,PCWSTR,Result},Win32::{
     UI::{Shell::{*,Common::ITEMIDLIST},WindowsAndMessaging::{GetAncestor,GetParent,GetPropW,SetPropW,RemovePropW,GetWindowThreadProcessId,IsWindow,PostMessageW,RegisterWindowMessageW,
         PeekMessageW,TranslateMessage,DispatchMessageW,PostQuitMessage,MsgWaitForMultipleObjectsEx,MSG,PM_REMOVE,WM_QUIT,QS_ALLINPUT,MWMO_INPUTAVAILABLE,GA_ROOT}}}};
 
+#[path="direct_ops.rs"]mod direct_ops;
+pub use direct_ops::configure_fast_operations;
+
 const MAX_ITEMS:usize=10000;
 const MAX_PATH_BYTES:usize=16*1024*1024;
 static WORKERS:Mutex<Vec<JoinHandle<()>>>=Mutex::new(Vec::new());
@@ -31,7 +34,19 @@ const ORIGIN_EPOCH_LO:PCWSTR=w!("ZSDesk.TransferOrigin.EpochLow");
 const ORIGIN_EPOCH_HI:PCWSTR=w!("ZSDesk.TransferOrigin.EpochHigh");
 const ORIGIN_ACTIVITY_LO:PCWSTR=w!("ZSDesk.TransferOrigin.ActivityLow");
 const ORIGIN_ACTIVITY_HI:PCWSTR=w!("ZSDesk.TransferOrigin.ActivityHigh");
-pub fn clear_origin(view:HWND){let _=unsafe{RemovePropW(view,ORIGIN_VALID)};}
+const EDIT_TICK:PCWSTR=w!("ZSDesk.TransferOrigin.EditTick");
+pub fn note_edit(view:HWND) {
+    if capture_origin(view).is_some(){
+        let stamp=(unsafe{windows::Win32::System::SystemInformation::GetTickCount()}as usize).max(1);
+        let _=unsafe{SetPropW(view,EDIT_TICK,Some(HANDLE(stamp as *mut _)))};
+    }
+}
+pub fn recent_edit(view:HWND)->bool{
+    if capture_origin(view).is_none(){return false;}
+    let tick=unsafe{GetPropW(view,EDIT_TICK)}.0 as u32;
+    tick!=0 && unsafe{windows::Win32::System::SystemInformation::GetTickCount()}.wrapping_sub(tick)<5000
+}
+pub fn clear_origin(view:HWND){let _=unsafe{RemovePropW(view,ORIGIN_VALID)};let _=unsafe{RemovePropW(view,EDIT_TICK)};}
 fn owns_view_thread(view:HWND)->bool{
     let mut process=0;let thread=unsafe{GetWindowThreadProcessId(view,Some(&mut process))};
     thread==unsafe{GetCurrentThreadId()}&&process==unsafe{GetCurrentProcessId()}
@@ -504,7 +519,7 @@ impl Access{
 impl Drop for ReplySignal{fn drop(&mut self){let _=unsafe{CloseHandle(HANDLE(self.0 as*mut _))};}}
 #[derive(Debug)]enum DropReply{Complete(Completion),SetupError{code:HRESULT,message:String}}
 #[derive(Clone,Debug)]struct Reply{sender:mpsc::SyncSender<DropReply>,ready:Arc<ReplySignal>}
-#[derive(Clone,Debug)]struct Request{token:usize,owner:isize,thread:u32,origin:Option<TransferOrigin>,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>,reply:Option<Reply>,access:Access,
+#[derive(Clone,Debug)]struct Request{direct:bool,token:usize,owner:isize,thread:u32,origin:Option<TransferOrigin>,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>,reply:Option<Reply>,access:Access,
     #[cfg(test)]test_gate:Option<Arc<ReplySignal>>,
 }
 pub fn paste(owner:HWND,destination:&Path)->Result<()>{
@@ -600,10 +615,11 @@ fn completion_for(request:&Request,result:Result<Outcome>)->Completion{
 fn prepare_request(owner:HWND,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>)->Result<Request>{
     if !matches!(operation,Operation::NewFolder){check_paths(&paths)?;}
     if let Some(destination)=&destination{check_paths(&[destination.clone()])?;}
+    if matches!(operation,Operation::Delete{..}|Operation::NewFolder){note_edit(owner);}
     let origin=capture_origin(owner);
     let root=unsafe{GetAncestor(owner,GA_ROOT)};let owner=if root.0.is_null(){owner}else{root};
     let access=Access::new(&paths,destination.as_deref(),operation);
-    Ok(Request{token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetWindowThreadProcessId(owner,None)},origin,paths,destination,operation,clipboard,reply:None,access,
+    Ok(Request{direct:direct_ops::enabled(operation),token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetWindowThreadProcessId(owner,None)},origin,paths,destination,operation,clipboard,reply:None,access,
         #[cfg(test)]test_gate:None})
 }
 fn submit(owner:HWND,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>)->Result<()>{
@@ -816,7 +832,14 @@ fn operation_flags(operation:Operation,quiet:bool)->FILEOPERATION_FLAGS{
 }
 struct NativeProgress(IOperationsProgressDialog);
 impl Drop for NativeProgress{fn drop(&mut self){let _=unsafe{self.0.StopProgressDialog()};}}
-fn perform(request:&Request,quiet:bool)->Result<Outcome>{perform_inner(request,quiet,false)}
+fn perform(request:&Request,quiet:bool)->Result<Outcome>{
+    let outcome=match direct_ops::perform(request){
+        Some(result)=>result,
+        None=>perform_inner(request,quiet,false)?,
+    };
+    clear_completed_move(request,&outcome);
+    Ok(outcome)
+}
 fn perform_inner(request:&Request,quiet:bool,cancel_before:bool)->Result<Outcome>{
     if !matches!(request.operation,Operation::NewFolder){check_paths(&request.paths)?;}
     unsafe{OleInitialize(None)?;}struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
@@ -878,10 +901,12 @@ fn perform_inner(request:&Request,quiet:bool,cancel_before:bool)->Result<Outcome
     let mut state=progress.lock().unwrap_or_else(|error|error.into_inner());
     let outcome=finish_outcome(&mut state,performed,native_aborted);
     drop(state);
+    Ok(outcome)
+}
+fn clear_completed_move(request:&Request,outcome:&Outcome){
     if !outcome.aborted&&request.operation==Operation::Move{if let Some(sequence)=request.clipboard{
         if let Ok(_clipboard)=Clipboard::open(None){if unsafe{GetClipboardSequenceNumber()}==sequence{let _=unsafe{EmptyClipboard()};}}
     }}
-    Ok(outcome)
 }
 
 #[cfg(test)]#[path="file_transfer_tests.rs"]mod tests;

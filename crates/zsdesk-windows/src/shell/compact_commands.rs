@@ -521,6 +521,21 @@ impl Compact {
                 )
             }
             .ok()?;
+            // The expanded page is queried separately from the compact root.
+            // A selected executable is not a filesystem paste destination.
+            let exe=!self.background && self.selection().is_ok_and(|items|unsafe{items.GetCount()}==Ok(1)
+                && unsafe{items.GetItemAt(0)}.ok().and_then(|item|super::file_transfer::item_path(&item).ok())
+                   .is_some_and(|p|p.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")) && !p.is_dir()));
+            if exe{
+                let base=self.first.get()+FULL_OFFSET;
+                for i in (0..unsafe{GetMenuItemCount(Some(full))}.max(0)).rev(){
+                    let id=unsafe{GetMenuItemID(full,i)};
+                    if (base..=self.full_last.get()).contains(&id) && super::menu::canonical_verb_at_offset(context,id-base)
+                        .is_some_and(|v|matches!(v.to_ascii_lowercase().as_str(),"paste"|"windows.paste"|"pastelink"|"windows.pastelink")){
+                        let _=unsafe{DeleteMenu(full,i as u32,MF_BYPOSITION)};
+                    }
+                }
+            }
             self.loaded.set(true);
         }
         Ok(context)

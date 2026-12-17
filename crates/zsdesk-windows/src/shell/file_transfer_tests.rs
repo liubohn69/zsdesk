@@ -262,7 +262,7 @@ fn window()->anyhow::Result<Window>{
 fn request(owner:HWND,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>)->Request{
     let origin=capture_origin(owner);let root=unsafe{GetAncestor(owner,GA_ROOT)};let owner=if root.0.is_null(){owner}else{root};
     let access=Access::new(&paths,destination.as_deref(),operation);
-    Request{token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetCurrentThreadId()},origin,paths,destination,operation,clipboard,reply:None,test_gate:None,access}
+    Request{direct:false,token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetCurrentThreadId()},origin,paths,destination,operation,clipboard,reply:None,test_gate:None,access}
 }
 fn digest(path:&Path)->anyhow::Result<String>{
     let mut hash=Sha256::new();let mut file=fs::File::open(path)?;let mut buffer=[0u8;65536];

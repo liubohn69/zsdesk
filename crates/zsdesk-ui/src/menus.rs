@@ -137,6 +137,7 @@ pub fn more_menu(has_selection: bool, network: bool) -> MenuSpec {
 pub fn command_glyph(id: &str) -> Option<(&'static str, bool)> {
     Some(match id {
         "bookmark-category" | "new-folder" => (crate::theme::glyph::FOLDER, true),
+        "developer-storage" => ("\u{E74D}", true),
         "reveal-result" => (crate::theme::glyph::FOLDER, false),
         key if key.starts_with("level-") => (crate::theme::glyph::FOLDER, true),
         "undo" => ("\u{E7A7}", true),
@@ -219,6 +220,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     buttons.push(MenuItemSpec::Separator);
     buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
+        entry(zsdesk_core::i18n::text("按文件名自动调整名称列宽"), "auto-name-width", true, ui.auto_name_width),
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
         submenu(zsdesk_core::i18n::text("界面字号"),vec![
@@ -300,7 +302,13 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
             item(zsdesk_core::i18n::text("其他标签颜色…"),"tab-color-inactive"),
             item(zsdesk_core::i18n::text("恢复主题配色"),"tab-color-default"),
         ]),
-        entry(zsdesk_core::i18n::text("紧凑侧边标签"), "side-tabs-compact", true, ui.side_tabs_compact),
+        submenu(zsdesk_core::i18n::text("侧边标签密度"), vec![
+            entry(zsdesk_core::i18n::text("标准"), "side-tabs-normal", true, !ui.side_tabs_compact && !ui.dense_side_tabs),
+            entry(zsdesk_core::i18n::text("紧凑侧边标签"), "side-tabs-medium", true, ui.side_tabs_compact && !ui.dense_side_tabs),
+            entry(zsdesk_core::i18n::text("超紧凑"), "side-tabs-dense", true, ui.dense_side_tabs),
+        ]),
+        entry(zsdesk_core::i18n::text("复用已打开的文件夹标签"), "reuse-folder-tabs", true, ui.reuse_folder_tabs),
+        entry(zsdesk_core::i18n::text("自动收起较少使用的标签（保留 10 个未锁定标签）"), "limit-folder-tabs", true, ui.limit_folder_tabs),
         entry(zsdesk_core::i18n::text("恢复侧边标签宽度"), "side-tabs-width-reset", ui.tab_placement != TabPlacement::Top, false),
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
@@ -333,6 +341,10 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
+        submenu(zsdesk_core::i18n::text("文件操作"), vec![
+            entry(zsdesk_core::i18n::text("快速移动（同盘，不覆盖）"), "fast-move", true, ui.fast_move),
+            entry(zsdesk_core::i18n::text("快速删除（确认后永久删除）"), "fast-delete", true, ui.fast_delete),
+        ]),
         item(zsdesk_core::i18n::text("文件颜色标签…"), "file-colors"),
         entry(zsdesk_core::i18n::text("双击空白处返回上一级"),"double-click-blank-up",true,ui.double_click_blank_up),
         entry(zsdesk_core::i18n::text("单击文件夹空白处返回上一级"),"single-click-blank-up",true,ui.single_click_blank_up),
@@ -472,7 +484,16 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "tab-placement-top"=>ui.tab_placement=zsdesk_core::model::explorer::TabPlacement::Top,
         "tab-placement-left"=>ui.tab_placement=zsdesk_core::model::explorer::TabPlacement::Left,
         "tab-placement-right"=>ui.tab_placement=zsdesk_core::model::explorer::TabPlacement::Right,
-        "side-tabs-compact"=>ui.side_tabs_compact=!ui.side_tabs_compact,
+        "side-tabs-compact"=>{ui.side_tabs_compact=!ui.side_tabs_compact;ui.dense_side_tabs=false;},
+        "side-tabs-normal"|"side-tabs-medium"|"side-tabs-dense"=>{
+            ui.side_tabs_compact=choice!="side-tabs-normal";
+            ui.dense_side_tabs=choice=="side-tabs-dense";
+        },
+        "reuse-folder-tabs"=>ui.reuse_folder_tabs=!ui.reuse_folder_tabs,
+        "limit-folder-tabs"=>ui.limit_folder_tabs=!ui.limit_folder_tabs,
+        "auto-name-width"=>ui.auto_name_width=!ui.auto_name_width,
+        "fast-move"=>ui.fast_move=!ui.fast_move,
+        "fast-delete"=>ui.fast_delete=!ui.fast_delete,
         "side-tabs-width-reset"=>ui.side_tabs_width=210,
         "space-preview" => ui.space_preview = !ui.space_preview,
         "space-preview-builtin" => ui.space_preview = true,
@@ -891,6 +912,16 @@ mod tests {
         assert_eq!(ui.tab_sources(), NewTabSources::uniform(false));
     }
 
+    #[test]
+    fn folder_and_transfer_options_roundtrip_without_enabling_permanent_delete() {
+        let mut ui=ExplorerUi::default();
+        assert!(ui.auto_name_width && ui.reuse_folder_tabs && !ui.limit_folder_tabs && !ui.fast_move && !ui.fast_delete);
+        for command in ["auto-name-width","reuse-folder-tabs","limit-folder-tabs","fast-move","fast-delete"]{
+            assert!(apply_interface_setting(&mut ui,command));
+        }
+        assert!(!ui.auto_name_width && !ui.reuse_folder_tabs && ui.limit_folder_tabs && ui.fast_move && ui.fast_delete);
+        assert!(command_glyph("developer-storage").is_some());
+    }
     #[test]
     fn opening_folders_in_a_new_tab_is_opt_in_and_reversible() {
         let mut ui = ExplorerUi::default();

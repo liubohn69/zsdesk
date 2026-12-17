@@ -189,6 +189,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg == WM_INITDIALOG {
         let entry = unsafe { &*(lp.0 as *const Entry) };
         let title = zsdesk_core::i18n::text("筛选当前文件夹");
+        crate::utility_panel::themed_actions(hwnd,zsdesk_windows::theme::menus_dark(),1,&[1,2],&[]);
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
             let _ = SetWindowTextW(hwnd, PCWSTR(wide(title).as_ptr()));

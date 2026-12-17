@@ -197,6 +197,11 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
         next.ui.set_tab_sources(saved.ui.tab_sources());
+        next.ui.reuse_folder_tabs=saved.ui.reuse_folder_tabs;
+        next.ui.limit_folder_tabs=saved.ui.limit_folder_tabs;
+        next.ui.auto_name_width=saved.ui.auto_name_width;
+        next.ui.fast_move=saved.ui.fast_move;
+        next.ui.fast_delete=saved.ui.fast_delete;
         next.ui.navigation_spacing=saved.ui.navigation_spacing;
         next.ui.navigation_style=saved.ui.navigation_style;
         next.ui.file_size_unit=saved.ui.file_size_unit;

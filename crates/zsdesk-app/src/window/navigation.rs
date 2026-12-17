@@ -1,5 +1,26 @@
 use super::*;
 
+fn folder_tab(tabs:&[ExplorerTab],active:usize,location:&ShellLocation)->Option<usize>{
+    let same=|tab:&ExplorerTab|shell_registration::same_location(tab.current(),location);
+    if tabs.get(active).is_some_and(same){Some(active)}else{tabs.iter().position(same)}
+}
+fn least_recent_tab(tabs:&[ExplorerTab],active:usize,recent:&[u64],protected:[Option<u64>;3])->Option<usize>{
+    if tabs.iter().filter(|t|!t.locked).count()<10{return None;}
+    tabs.iter().enumerate().filter(|(i,t)|*i!=active&&!t.locked&&!protected.contains(&Some(t.id)))
+        .min_by_key(|(_,t)|recent.iter().position(|id|*id==t.id)).map(|(index,_)|index)
+}
+
+#[cfg(test)]
+#[test]
+fn reuse_matches_full_location_and_limit_preserves_live_and_locked_tabs(){
+    let mut tabs:Vec<_>=(0..11).map(|id|ExplorerTab::new(id,ShellLocation::Path(format!(r"C:\{id}\same").into()))).collect();
+    assert_eq!(folder_tab(&tabs,0,&ShellLocation::Path(r"c:\2\SAME".into())),Some(2));
+    assert_eq!(folder_tab(&tabs,0,&ShellLocation::Path(r"D:\2\same".into())),None);
+    tabs[0].locked=true;
+    assert_eq!(least_recent_tab(&tabs[..10],1,&[],[None;3]),None);
+    assert_eq!(least_recent_tab(&tabs,1,&[2,3],[Some(4),Some(5),Some(6)]),Some(7));
+}
+
 #[derive(Clone)]
 pub(super) struct NavigationRequest {
     pub tab:ExplorerTab,
@@ -82,7 +103,7 @@ impl WindowState {
         self.tree=None;
         if !self.session.ui.show_tree{self.relayout();self.position_children();return;}
         match unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())} {
-            Ok(tree)=>{self.tree=Some(tree);self.theme_children();self.relayout();self.position_children();},
+            Ok(tree)=>{super::navigation_menu::attach(self.hwnd,&tree,&self.config_path);self.tree=Some(tree);self.theme_children();self.relayout();self.position_children();},
             Err(error)=>self.show_message(zsdesk_core::tr_format!("无法更新导航窗格：{error}", error=error)),
         }
     }
@@ -136,6 +157,7 @@ impl WindowState {
             Some(index) => index,
             None => {
                 let id = self.session.take_id();
+                self.make_tab_room();
                 self.session.tabs.push(ExplorerTab::new(id, request.location));
                 self.session.tabs.len() - 1
             }
@@ -156,12 +178,15 @@ impl WindowState {
     pub(super) unsafe fn capture_active(&mut self) {
         if self.pending.is_some() {return;}
         let Some(id)=self.shown_tab else {return;};
+        // A transient save/open picker does not persist the caller's views.
+        if self.picker.is_some(){return;}
         let mut snapshot=self.browser.as_ref().and_then(|b|unsafe {b.capture_view()});
         if !self.background_pane{if let Some(view)=snapshot.as_mut(){self.columns.preserve_tab_view(view);}}
         if let Some(view)=snapshot.as_ref(){self.remember_columns(id,view);}
         if let Some(tab)=self.session.tabs.iter_mut().find(|t|t.id==id) {tab.view=snapshot;}
     }
     pub(super) unsafe fn request_navigation(&mut self,request:NavigationRequest) {
+        if !self.background_pane{let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};}
         self.selected_color=None;
         if self.folder_filter.as_ref().is_some_and(|f|f.source==self.browser_source){self.folder_filter=None;}
         self.deferred_selection=None;
@@ -212,6 +237,8 @@ impl WindowState {
     /// Only an explicit folder invocation consults this preference. Up, history,
     /// typed addresses, parent breadcrumbs and restoring a session are navigation.
     pub(super) unsafe fn open_folder(&mut self, location: ShellLocation, source: FolderSource) {
+        #[cfg(test)]
+        crate::runtime::trace(&format!("open-folder tree={} this-pc={}",source==FolderSource::Tree,location==ShellLocation::ThisPc));
         if self.session.ui.tab_sources().enabled(source) && self.picker.is_none()
             && !shell_registration::same_location(self.current_location(), &location)
         {
@@ -227,11 +254,27 @@ impl WindowState {
         if tab.navigate(location)||replacing_pending_search {unsafe {self.request_navigation(NavigationRequest{from_tree,..NavigationRequest::new(tab)});}}
     }
     pub(super) unsafe fn navigation_completed(&mut self,location:ShellLocation) {
+        // A posted Shell completion can arrive after the live view has moved on.
+        // File change notifications are not user requests to navigate to a parent.
+        if self.pending.is_none() && self.queued.is_none() && self.shown_tab==Some(self.session.active_tab().id) {
+            if let (Some(current),Some(reported))=(self.current_location().as_path(),location.as_path()){
+                if current.parent().is_some_and(|parent|crate::explorer_forwarder::same_path(parent,reported)){
+                    let live=self.browser.as_ref().and_then(|b|unsafe{b.current_view()}.ok())
+                        .and_then(|v|zsdesk_windows::shell::file_transfer::folder_path(&v).ok());
+                    if live.as_deref().is_some_and(|p|crate::explorer_forwarder::same_path(p,current)){return;}
+                    if zsdesk_windows::shell::file_transfer::recent_edit(self.view_hwnd) && current.is_dir(){
+                        diagnostics::record("navigation","retain-directory-after-edit",None);
+                        unsafe{self.navigate_current();}return;
+                    }
+                }
+            }
+        }
         self.apply_content_font();
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.view_hwnd=self.browser.as_ref().and_then(|b|b.view_window()).unwrap_or_default();
         if let Some(identity)=self.identity_for_source(self.browser_source){wheel_input::install(self.view_hwnd,self.hwnd,identity);
             let _=zsdesk_windows::shell::file_transfer::bind_origin(self.view_hwnd,identity.source,identity.tab,identity.epoch);}
+        let previous_tab=self.shown_tab;
         let completed_request=self.pending.is_some();
         let completed_tab = self.pending.as_ref().map(|request| request.tab.id).or(self.shown_tab);
         let active_completion = completed_tab == Some(self.session.active_tab().id);
@@ -309,8 +352,18 @@ impl WindowState {
             self.queued=Some(NavigationRequest::new(self.session.active_tab().clone()));
         }
         self.publish_listary_folder();
-        self.save();
+        // A preferences transaction needs a real primary session, not the
+        // default This PC tab. Only coalesce navigation within a saved tab.
+        let changed_tab = previous_tab.is_none() || previous_tab != self.shown_tab;
+        if self.picker.is_none() && self.queued.is_none() {
+            if changed_tab || self.session.bookmarks != self.bookmarks_saved
+                || unsafe { SetTimer(Some(self.hwnd), TIMER_NAV_SAVE, 420, None) } == 0
+            {
+                self.save();
+            }
+        }
         if !self.background_pane && self.queued.is_none() { self.restore_folder_layout(); }
+        if self.queued.is_none(){ self.schedule_name_fit(); }
         unsafe {self.rebuild_tabs();}
         if self.queued.is_none() {
             let current=self.current_location().clone();
@@ -318,7 +371,14 @@ impl WindowState {
             // click keeps the clicked row; any other navigation never opens
             // tree branches unless "展开到打开的文件夹" is on.
             if !self.background_pane && !matches!(&current,ShellLocation::Search{..}){if let Some(tree)=self.tree.as_ref().filter(|_|self.session.ui.show_tree) {
-                if from_tree {unsafe {tree.adopt_location(&current);}} else {unsafe {tree.select_location_with_policy(&current,self.navigation_auto_expand());}}
+                let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};
+                if from_tree || self.picker.is_some() {
+                    // In Office pickers the left row is the starting location. Browsing
+                    // below it must not synchronously expand or steal focus from DefView.
+                    unsafe {tree.adopt_location(&current);}
+                } else if changed_tab || unsafe{SetTimer(Some(self.hwnd),TIMER_NAV_TREE,100,None)}==0 {
+                    unsafe {tree.select_location_with_policy(&current,self.navigation_auto_expand());}
+                }
             }}
             self.theme_children();
             self.refresh_status();
@@ -343,9 +403,34 @@ impl WindowState {
         if let Some(request)=self.queued.take() {unsafe {self.request_navigation(request);}}
         else {unsafe{self.drain_open_requests();}}
     }
+    // Evict at most one tab per open. Enabling the preference must never
+    // close a whole restored session, and Ctrl+Shift+T bypasses the limit.
+    pub(super) fn make_tab_room(&mut self) {
+        if !self.session.ui.limit_folder_tabs || self.picker.is_some() {return;}
+        if let Some(index)=least_recent_tab(&self.session.tabs,self.session.active_tab,&self.recent_tabs,
+            [self.shown_tab,self.pending.as_ref().map(|r|r.tab.id),self.queued.as_ref().map(|r|r.tab.id)]) {
+            let removed=self.session.tabs.remove(index);
+            if index<self.session.active_tab{self.session.active_tab-=1;}
+            self.closed_tabs.push(removed);
+            if self.closed_tabs.len()>20{self.closed_tabs.remove(0);}
+        }
+    }
     pub(super) unsafe fn new_tab(&mut self,location:ShellLocation) {
+        if self.session.ui.reuse_folder_tabs && self.picker.is_none() {
+            if let Some(index)=folder_tab(&self.session.tabs,self.session.active_tab,&location){
+                unsafe{self.select_tab(index);}
+                return;
+            }
+        }
+        unsafe{self.fresh_tab(location);}
+    }
+    #[cfg_attr(test, track_caller)]
+    pub(super) unsafe fn fresh_tab(&mut self,location:ShellLocation) {
+        #[cfg(test)]
+        crate::runtime::trace(&format!("new-tab from {} this-pc={}", std::panic::Location::caller(), location==ShellLocation::ThisPc));
         unsafe {self.capture_active();}
         let id=self.session.take_id();
+        self.make_tab_room();
         self.session.tabs.push(ExplorerTab::new(id,location));
         self.session.active_tab=self.session.tabs.len()-1;
         unsafe {self.rebuild_tabs();self.navigate_current();}

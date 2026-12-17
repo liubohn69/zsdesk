@@ -117,12 +117,23 @@ struct FormatKey { font: Font, size: u32, weight: u16, align: Align, center: boo
 
 /// Reclaim unused pages in the process heaps after graphics allocations have been freed.
 pub fn reclaim_unused_heap_pages() {
+    reclaim_heap_pages(std::time::Duration::from_secs(60));
+}
+
+/// The paint timer often runs before a closed window's STA drops its Shell
+/// resources. Allow one earlier pass after thread teardown, sharing the
+/// process-wide throttle with normal paint-idle requests.
+pub fn reclaim_after_window_exit() {
+    reclaim_heap_pages(std::time::Duration::from_secs(10));
+}
+
+fn reclaim_heap_pages(cooldown: std::time::Duration) {
     use std::sync::Mutex;
-    use std::time::{Duration,Instant};
+    use std::time::Instant;
     use windows::Win32::System::{Memory::{HeapSetInformation,HeapOptimizeResources},SystemServices::{HEAP_OPTIMIZE_RESOURCES_INFORMATION,HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION}};
     static LAST:Mutex<Option<Instant>>=Mutex::new(None);
     let Ok(mut last)=LAST.try_lock() else{return;};
-    if last.is_some_and(|t|t.elapsed()<Duration::from_secs(60)){return;}
+    if last.is_some_and(|t|t.elapsed()<cooldown){return;}
     *last=Some(Instant::now());
     drop(last);
     let options=HEAP_OPTIMIZE_RESOURCES_INFORMATION{Version:HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,Flags:0};
@@ -130,7 +141,7 @@ pub fn reclaim_unused_heap_pages() {
 }
 
 /// Keep paint resources across a burst of input, then drop the backing buffers.
-pub const PAINT_IDLE_MS:u32=2_000;
+pub const PAINT_IDLE_MS:u32=1_400;
 
 /// Owner of the device-independent factories and one DC render target.
 pub struct Gfx {
@@ -177,6 +188,10 @@ impl Gfx {
         }
         self.wic.borrow_mut().take();
         self.d2d.borrow_mut().take();
+        // Preserve the common formats, discard accumulated DPI/zoom variants.
+        let tick=self.format_clock.get();
+        let mut formats=self.formats.borrow_mut();
+        if formats.len()>16{formats.retain(|_,(last,_)|tick.wrapping_sub(*last)<16);}
     }
 
     pub fn cache_stats(&self) -> (usize, bool) { (self.formats.borrow().len(), self.target.borrow().is_some()) }

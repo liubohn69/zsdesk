@@ -10,7 +10,7 @@ pub fn message()->u32 {
 }
 fn closable_class(class:&str)->bool{
     matches!(class,"ZSDesk.Native.Explorer"|"ZSDesk.Native.DesktopHost"|"ZSDesk.SearchHotkey"|"ZSDesk.UtilityPanel"
-        |"ZSDesk.FolderOccupancy"|"ZSDesk.Diagnostics.Window"|"ZSDesk.QuickPreview"|"ZsuiMainWindow")
+        |"ZSDesk.DeveloperSpace"|"ZSDesk.FolderOccupancy"|"ZSDesk.Diagnostics.Window"|"ZSDesk.QuickPreview"|"ZsuiMainWindow")
 }
 pub fn executable(pid:u32)->Option<std::path::PathBuf>{
     let handle=unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid)}.ok()?;

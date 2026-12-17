@@ -15,7 +15,7 @@ use windows::{core::{BOOL,PWSTR},Win32::{Foundation::{CloseHandle,COLORREF,FILET
         Input::KeyboardAndMouse::{GetAsyncKeyState,IsWindowEnabled,VK_SHIFT},WindowsAndMessaging::*}}};
 
 pub(super) const LEASE_MS:u64=8000;
-pub(super) const PREPARE_MS:u64=8000;
+pub(super) const PREPARE_MS:u64=1250;
 const MAX_LEASES:usize=16;
 const PROPERTY:windows::core::PCWSTR=windows::core::w!("ZSDesk.ExplorerVisibilityLease.v1");
 const CHANGED_STYLE:u32=WS_EX_LAYERED.0|WS_EX_TOOLWINDOW.0|WS_EX_APPWINDOW.0;
@@ -133,7 +133,7 @@ impl Connection {
             .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let input=Arc::new(Mutex::new(child.stdin.take()));let stdout=child.stdout.take().context("guard output")?;
         let leases=Arc::new(Mutex::new(HashMap::<u64,Lease>::new()));let recovery=leases.clone();
-        let reader_input=input.clone();
+
         let(tx,events)=mpsc::channel();
         let reader=thread::Builder::new().name("zsdesk-explorer-lease-recovery".into()).stack_size(256*1024).spawn(move||{
             for line in BufReader::new(stdout).lines(){
@@ -142,9 +142,8 @@ impl Connection {
                 match &event {
                     Event::Prepared(lease)=>{
                         if let Ok(mut known)=recovery.lock(){known.insert(lease.id,lease.clone());}
-                        // The recovery reader does not wait for Shell COM or
-                        // navigation. Mask a new window before its first paint.
-                        let _=send(&reader_input,&Control::Hide(lease.id));
+                        // CabinetWClass also hosts Control Panel and Network Connections.
+                        // Only the forwarding worker can authorize hiding a known folder.
                     },
                     Event::Hidden(lease)=>{if let Ok(mut known)=recovery.lock(){known.insert(lease.id,lease.clone());}},
                     Event::Restored{lease,..}|Event::Closed{lease}=>{if let Ok(mut known)=recovery.lock(){known.remove(lease);}},
@@ -165,6 +164,7 @@ impl Connection {
         lease.live_at(now())&&self.leases.lock().is_ok_and(|known|known.get(&lease.id).is_some_and(|current|
             current.identity==lease.identity&&current.started==lease.started&&current.deadline==lease.deadline))
     }
+    pub fn hide_supported(&self,id:u64)->Result<()>{send(&self.input,&Control::Hide(id))}
     pub fn restore(&self,id:u64){let _=send(&self.input,&Control::Restore(id));}
     pub fn commit(&self,lease:&Lease)->Result<()>{ensure!(self.active(lease),"来源窗口隐藏租约已结束");send(&self.input,&Control::Commit(lease.id))}
     pub fn exited(&mut self)->bool{self.child.try_wait().ok().flatten().is_some()}
@@ -203,12 +203,7 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
     let accepted=WATCHER.with(|slot|{let Ok(mut slot)=slot.try_borrow_mut()else{return false;};
         if let Some(watcher)=slot.as_mut(){watcher.observe(EVENT_OBJECT_SHOW,source);true}else{false}});
     if !accepted{return windows::Win32::Foundation::LRESULT(0);}
-    let until=Instant::now()+Duration::from_millis(50);
-    loop{
-        if !process_commands(){break;}
-        let state=WATCHER.with(|slot|slot.borrow().as_ref().and_then(|watcher|watcher.entries.values().find(|entry|entry.lease.identity.window==source.0 as isize).map(|entry|entry.hidden)));
-        if state!=Some(false)||Instant::now()>=until{break;}thread::sleep(Duration::from_millis(1));
-    }
+    // Let Explorer finish publishing its view before asking ShellWindows for it.
     windows::Win32::Foundation::LRESULT(0)
 }
 impl Watcher {
@@ -352,7 +347,7 @@ fn run_guard()->Result<()>{
         if !process_commands(){break;}
         let mut message=MSG::default();while unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
         let healthy=WATCHER.with(|slot|{if let Some(watcher)=slot.borrow_mut().as_mut(){watcher.expire();
-            !watcher.enabled||now().saturating_sub(watcher.heartbeat)<PREPARE_MS+1000}else{false}});
+            !watcher.enabled||now().saturating_sub(watcher.heartbeat)<LEASE_MS+1000}else{false}});
         // A live host can still have a stuck coordinator. Stop intercepting
         // new windows until that coordinator returns and establishes a new
         // guarded connection; already-hidden windows have a fixed deadline.

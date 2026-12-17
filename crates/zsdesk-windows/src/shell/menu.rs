@@ -165,7 +165,7 @@ extern "C" { fn zs_menu_shared_host(enabled:i32); fn zs_menu_set_working_directo
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuOutcome { Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
+pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuInterceptions { pub rename: bool, pub open: bool, pub file_actions:bool }
@@ -534,7 +534,10 @@ pub fn forward_menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
     handled
 }
 
+#[path="host_commands.rs"]mod host_commands;
 pub struct ShellMenu {
+    file_host_mask:Cell<u8>,
+    file_host:Cell<bool>,
     menu: IContextMenu,
     hmenu: HMENU,
     owns_menu:Cell<bool>,
@@ -556,7 +559,7 @@ pub struct ShellMenu {
 impl ShellMenu {
     pub fn new(menu: IContextMenu) -> Result<Self> {
         let hmenu = unsafe { CreatePopupMenu()? };
-        Ok(Self { menu, hmenu,owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None),exposed_new_folder:Cell::new(false),host_new_folder:Cell::new(false) })
+        Ok(Self { menu, hmenu,file_host_mask:Cell::new(0),file_host:Cell::new(false),owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None),exposed_new_folder:Cell::new(false),host_new_folder:Cell::new(false) })
     }
     pub fn new_background(menu:IContextMenu)->Result<Self>{let mut value=Self::new(menu)?;value.background=true;Ok(value)}
 
@@ -640,6 +643,10 @@ impl ShellMenu {
     }
 
     pub fn hmenu(&self) -> HMENU { self.hmenu }
+    pub fn file_manager_commands(&self,folder:bool,exe:bool,options:&ContextMenuOptions)->Result<()>{
+        self.file_host.set(folder||exe);
+        host_commands::normalize(self,folder,exe,options)
+    }
     pub fn set_input_context(&self,keyboard:bool,f10:bool){self.input_flags.set(u32::from(keyboard)|(u32::from(keyboard&&f10)<<1));}
     pub fn set_directory(&self,path:Option<&std::path::Path>){
         use std::os::windows::ffi::OsStrExt;
@@ -760,6 +767,7 @@ impl ShellMenu {
         let result = self.track_populated(owner,point,pidls,folder,background,browser,
             application_count + extra.count(),intercept,before)?;
         if let MenuOutcome::Application(id) = result {
+            if self.file_host.get(){if let Some(action)=host_commands::action(id){return Ok(action);}}
             if id == EXPOSED_NEW_FOLDER && self.exposed_new_folder.get() {
                 if self.host_new_folder.get() { return Ok(MenuOutcome::NewFolder); }
                 return self.invoke_exposed_new_folder(owner, before);
@@ -777,6 +785,7 @@ impl ShellMenu {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let mut applications = application_ids(application_count)?;
         if self.exposed_new_folder.get() { applications.push(EXPOSED_NEW_FOLDER); }
+        for i in 0..4{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
         if !options.drawn&&uses_modern_presenter(options.modern,self.extended.get()&&self.input_flags.get()&2==0,application_count,background,folder.is_some()){
@@ -837,6 +846,7 @@ impl ShellMenu {
             && verb.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("newfolder")) {
             return Ok(MenuOutcome::NewFolder);
         }
+        if self.file_host.get(){if let Some(action)=verb.as_deref().and_then(host_commands::verb_action){return Ok(action);}}
         if let Some(action) = intercepted_verb(verb.as_deref(), intercept,shift) { return Ok(action); }
         before()?;
         if let Err(error)=self.invoke(owner,command,point,shift,control){
@@ -1058,6 +1068,7 @@ pub(super) fn canonical_verb(context: &IContextMenu, id: u32) -> Option<String> 
     // The deferred top-level shortcut presents as the provider's NewFolder
     // command (icon, catalog identity); it is dispatched by ShellMenu itself.
     if id == EXPOSED_NEW_FOLDER { return Some("NewFolder".into()); }
+    if let Some(v)=host_commands::canonical(id){return Some(v.into());}
     if !ShellMenu::is_shell_id(id) { return None; }
     canonical_verb_at_offset(context, id - SHELL_FIRST)
 }

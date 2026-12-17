@@ -245,6 +245,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         zsdesk_windows::theme::set_dark_frame(hwnd, state.dark);
         zsdesk_windows::theme::round_corners(hwnd, false);
+        crate::utility_panel::themed_actions(hwnd,state.dark,1,&[1,2,223],&[225]);
         let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide(tr("搜索快捷键")).as_ptr())) };
         for (id, s) in [
             (221, "唤起搜索窗口"),

@@ -129,7 +129,7 @@ fn portable()->bool{
     })
 }
 pub(crate) fn check()->Result<Outcome>{
-    check_with(version(env!("CARGO_PKG_VERSION")).context(zsdesk_core::i18n::text("当前版本号无效"))?,crate::edition::key(),portable(),||bytes(&mirror_url(lanzou::MANIFEST)?),||bytes("https://api.github.com/repos/qiu7824/zsdesk/releases/latest"))
+    check_with(version(env!("CARGO_PKG_VERSION").split_once('-').map_or(env!("CARGO_PKG_VERSION"), |(base, _)| base)).context(zsdesk_core::i18n::text("当前版本号无效"))?,crate::edition::key(),portable(),||bytes(&mirror_url(lanzou::MANIFEST)?),||bytes("https://api.github.com/repos/qiu7824/zsdesk/releases/latest"))
 }
 fn checksum(manifest:&str,name:&str)->Result<String>{
     let values:Vec<_>=manifest.lines().filter_map(|line|{

@@ -52,7 +52,12 @@ fn main() {
     // Make the compiled build script itself depend on the embedded manifest.
     // This also rejects a stale or incomplete resource before the MSVC link.
     let manifest = include_bytes!("resources/zsdesk.exe.manifest");
-    embed_resource::compile("resources/zsdesk.rc", embed_resource::NONE)
+    println!("cargo:rerun-if-changed=resources/cleanup.rc");
+    println!("cargo:rerun-if-changed=resources/cleanup.ico");
+    embed_resource::compile_for("resources/cleanup.rc", ["space_cleanup"], embed_resource::NONE)
+        .manifest_required()
+        .expect("failed to embed cleanup icon");
+    embed_resource::compile_for("resources/zsdesk.rc", ["zsdesk-app"], embed_resource::NONE)
         .manifest_required()
         .expect("failed to embed the Windows application manifest");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

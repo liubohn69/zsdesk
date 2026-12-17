@@ -221,14 +221,15 @@ impl WindowState {
                 }
             }
             let icon_size = self.sf(ICON_DIP as f32);
-            let icon_rect = RectF::new(r.x + self.sf(if self.layout.vertical_tabs{12.0}else{8.0}), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
+            let dense = self.layout.vertical_tabs && self.session.ui.dense_side_tabs;
+            let icon_rect = RectF::new(r.x + self.sf(if dense{3.0}else if self.layout.vertical_tabs{12.0}else{8.0}), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
             let show_close = slot.show_close || hovered;
             if self.session.tabs[slot.index].locked&&!show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
             else if let Some(Some(bitmap)) = icons.get(n) { cv.image(bitmap, pixel_aligned_icon(icon_rect), 1.0); }
             else { cv.glyph(if matches!(self.session.tabs[slot.index].current(),ShellLocation::Search{..}){glyph::SEARCH}else{glyph::FOLDER}, icon_rect, self.sf(14.0), text); }
             let title_right = if show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
             let title = self.session.tabs[slot.index].current().title();
-            let title_x = icon_rect.right() + self.sf(if self.layout.vertical_tabs{8.0}else{5.0});
+            let title_x = icon_rect.right() + self.sf(if dense{3.0}else if self.layout.vertical_tabs{8.0}else{5.0});
             cv.text(&title, RectF::new(title_x, r.y, (title_right - title_x).max(0.0), r.h), &self.ui_style().weight(appearance.weight), text);
             if show_close {
                 let close = rf(slot.close);
@@ -285,20 +286,46 @@ impl WindowState {
         }
     }
 
+    // Route native View commands to the existing Direct2D band. This keeps
+    // the Explorer host, drag regions, accessibility and command IDs intact.
+    fn zs_action(&self,cv:&Canvas,r:RectF,label:Option<&str>,icon:zsui::ZsIcon,enabled:bool,color:Color){
+        use zsui::{View,ViewLayoutCx,ViewPaintCx,NativeDrawCommand};
+        let dpi=zsui::Dpi::new(self.interface_dpi() as f32);
+        let mut control=match label{
+            Some(t)=>zsui::toolbar_button::<()>(t,icon),
+            None=>zsui::icon_button::<()>("",icon),
+        }.enabled(enabled);
+        let area=zsui::Rect{x:r.x.round() as i32,y:r.y.round() as i32,width:r.w.round() as i32,height:r.h.round() as i32};
+        control.layout(&mut ViewLayoutCx::new(area,dpi));
+        let mut paint=ViewPaintCx::new(dpi);control.paint(&mut paint);
+        let rect=|v:zsui::Rect|RectF::new(v.x as f32,v.y as f32,v.width as f32,v.height as f32);
+        cv.push_clip(r);
+        for cmd in paint.into_plan().commands{
+            match cmd{
+                NativeDrawCommand::Icon(i)=>cv.glyph(i.icon.windows_fluent_glyph(),rect(i.bounds),self.sf(15.).min(i.bounds.height as f32),color),
+                NativeDrawCommand::Text(t) if !t.text.is_empty()=>{
+                    let v=rect(t.bounds);
+                    cv.text(&t.text,RectF::new(v.x,r.y,(r.right()-v.x).max(0.),r.h),&self.ui_style(),color);
+                }
+                _=>{}
+            }
+        }
+        cv.pop_clip();
+    }
     fn paint_nav(&self, cv: &Canvas, address_icon: Option<&ID2D1Bitmap>) {
         let p = &self.palette;
         let l = &self.layout;
         let tab = self.session.active_tab();
         let busy = self.pending.is_some();
         let buttons = [
-            (l.back, Hit::Back, glyph::BACK, tab.can_go_back() && !busy),
-            (l.forward, Hit::Forward, glyph::FORWARD, tab.can_go_forward() && !busy),
-            (l.up, Hit::Up, glyph::UP, !matches!(self.current_location(), ShellLocation::ThisPc) && !busy),
-            (l.refresh, Hit::Refresh, glyph::REFRESH, true),
+            (l.back, Hit::Back, zsui::ZsIcon::Back, tab.can_go_back() && !busy),
+            (l.forward, Hit::Forward, zsui::ZsIcon::Forward, tab.can_go_forward() && !busy),
+            (l.up, Hit::Up, zsui::ZsIcon::Up, !matches!(self.current_location(), ShellLocation::ThisPc) && !busy),
+            (l.refresh, Hit::Refresh, zsui::ZsIcon::Refresh, true),
         ];
         for (rect, hit, g, enabled) in buttons {
             if enabled { self.button_fill(cv, rect, hit, self.sf(4.0)); }
-            cv.glyph(g, rf(rect), self.sf(14.0), if enabled { c(p.text) } else { c(p.text_disabled) });
+            self.zs_action(cv,rf(rect),None,g,enabled,if enabled { c(p.text) } else { c(p.text_disabled) });
         }
         if !l.command_toggle.is_empty(){
             self.button_fill(cv,l.command_toggle,Hit::ToggleCommandBar,self.sf(4.0));
@@ -397,6 +424,7 @@ impl WindowState {
             if enabled { self.button_fill(cv, *rect, hit, self.sf(4.0)); }
             let color = if enabled { c(p.text) } else { c(p.text_disabled) };
             let r = rf(*rect);
+            // Use the same two-tone geometry as the file menu, including at compact widths.
             let draw_icon = |bounds:RectF| {
                 let side=self.sf(16.0).min(bounds.h).min(bounds.w);
                 let icon=RectF::new((bounds.x+(bounds.w-side)/2.).round(),(bounds.y+(bounds.h-side)/2.).round(),side,side);

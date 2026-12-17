@@ -147,7 +147,7 @@ pub fn compress_zip(paths: &[PathBuf]) -> Result<PathBuf> {
 
 // Each member is created under a fresh directory. Names that Windows would reinterpret
 // (device names, alternate streams, absolute paths, trailing dots/spaces) are rejected.
-fn member_path(name: &str) -> Result<PathBuf> {
+pub fn member_path(name: &str) -> Result<PathBuf> {
     ensure!(!name.starts_with(['/', '\\']), "压缩包包含绝对路径");
     let mut relative = PathBuf::new();
     for part in name

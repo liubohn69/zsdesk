@@ -118,25 +118,20 @@ pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> 
 fn selection_colors(background: u32) -> (u32, u32) {
     let [r,g,b,_] = background.to_le_bytes();
     if u32::from(r)*299 + u32::from(g)*587 + u32::from(b)*114 >= 128_000 {
-        (0x9e5a00, 0xffffff) // #005a9e on a light field
+        // Match the native EDIT colors used by 0.4.8, with opaque composition
+        // so a glass frame never turns the selection transparent.
+        use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT};
+        unsafe {(GetSysColor(COLOR_HIGHLIGHT),GetSysColor(COLOR_HIGHLIGHTTEXT))}
     } else {
         (0xffcf91, 0x1c1710)
     }
 }
 
 #[test]
-fn address_selection_colors_have_strong_contrast_for_both_palettes() {
-    fn luminance(color: u32) -> f64 {
-        let [r, g, b, _] = color.to_le_bytes();
-        let linear = |v: u8| {
-            let v = f64::from(v)/255.;
-            if v <= 0.04045 { v/12.92 } else { ((v+0.055)/1.055).powf(2.4) }
-        };
-        0.2126*linear(r) + 0.7152*linear(g) + 0.0722*linear(b)
+fn address_selection_uses_system_edit_highlight_and_retains_dark_palette() {
+    use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT};
+    for field in [0xffffff,0xfafafa] {
+        assert_eq!(selection_colors(field),unsafe{(GetSysColor(COLOR_HIGHLIGHT),GetSysColor(COLOR_HIGHLIGHTTEXT))});
     }
-    for field in [0xffffff, 0xfafafa, 0x202020, 0x191919] {
-        let (a,b) = selection_colors(field);
-        let (a,b) = (luminance(a),luminance(b));
-        assert!((a.max(b)+0.05)/(a.min(b)+0.05) > 6.);
-    }
+    assert_eq!(selection_colors(0x202020),(0xffcf91,0x1c1710));
 }

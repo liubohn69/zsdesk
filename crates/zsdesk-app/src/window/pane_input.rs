@@ -9,7 +9,7 @@ static BLANK_CONTEXTS:OnceLock<Mutex<HashMap<isize,usize>>>=OnceLock::new();
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Identity {pub source:usize,pub tab:u64,pub epoch:u64}
-pub(super) enum Intent {Action(usize),Wheel(i32),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
+pub(super) enum Intent {Action(usize),Wheel(i32),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
 struct Envelope {owner:isize,identity:Identity,intent:Intent}
 
 pub(super) fn post(owner:HWND,identity:Identity,intent:Intent)->bool {
@@ -267,6 +267,21 @@ impl WindowState {
         if self.identity_for_source(envelope.identity.source)!=Some(envelope.identity){return;}
         match envelope.intent {
             Intent::TransferMessage(message)=>self.show_message(message),
+            Intent::OpenExplicit{path,new_window}=>{
+                if envelope.identity.source!=self.browser_source{self.activate_pane(!self.active_pane_right);}
+                if self.browser_source!=envelope.identity.source||self.session.active_tab().id!=envelope.identity.tab||self.pending.is_some(){return;}
+                if self.picker.is_some(){self.show_message(zsdesk_core::i18n::text("文件选择窗口请直接打开文件夹").into());return;}
+                let target=ShellLocation::Path(path);
+                if new_window{self.open_in_new_window(&target);}else{unsafe{self.new_tab(target);}}
+            }
+            Intent::RevealStorage(path) => {
+                if envelope.identity.source != self.browser_source { self.activate_pane(!self.active_pane_right); }
+                if self.browser_source != envelope.identity.source || self.session.active_tab().id != envelope.identity.tab
+                    || self.pending.is_some() || self.picker.is_some() { return; }
+                if let Some(request) = navigation::reveal_result_request(&path) {
+                    unsafe { self.open_requested(request); }
+                }
+            }
             Intent::RevealResult(path) => {
                 if envelope.identity.source != self.browser_source { self.activate_pane(!self.active_pane_right); }
                 if self.browser_source != envelope.identity.source || self.session.active_tab().id != envelope.identity.tab
