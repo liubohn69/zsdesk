@@ -30,6 +30,15 @@ jobs:
           ref: ${{ steps.dependency.outputs.revision }}
           path: zsui
       - uses: dtolnay/rust-toolchain@1.99.0
+      # User AppData is intentionally excluded from duplicate/version cleanup.
+      # Keep synthetic folders outside both AppData and the source checkout.
+      - name: Set up isolated filesystem fixtures
+        shell: pwsh
+        run: |
+          $fixtures = Join-Path $env:RUNNER_TEMP 'zsdesk-fixtures'
+          New-Item -Path $fixtures -ItemType Directory -Force | Out-Null
+          "TEMP=$fixtures" >> $env:GITHUB_ENV
+          "TMP=$fixtures" >> $env:GITHUB_ENV
       - name: Test
         working-directory: zsdesk
         run: cargo test --workspace --release --locked
