@@ -74,7 +74,6 @@ pub fn run(profile: PathBuf, action: Action) -> Result<()> {
     let _win_e_bridge = crate::win_e_bridge::Bridge::start(&profile).unwrap_or_else(|error| {
         crate::win_e_bridge::report_error(&profile, &format!("{error:#}")); None
     });
-    let _explorer_forwarder=crate::explorer_forwarder::Bridge::start(&profile)?;
     let _file_dialog_takeover=crate::file_dialog_takeover::Bridge::start(&profile)?;
     resident::run(profile,action,&instance)
 }

@@ -12,10 +12,15 @@ use windows::{core::{BOOL,PWSTR},Win32::{Foundation::{CloseHandle,COLORREF,FILET
         OpenProcessToken,QueryFullProcessImageNameW,WaitForSingleObject,PROCESS_ACCESS_RIGHTS,
         PROCESS_NAME_WIN32,PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{Accessibility::{SetWinEventHook,UnhookWinEvent,HWINEVENTHOOK},
-        Input::KeyboardAndMouse::{GetAsyncKeyState,IsWindowEnabled,VK_SHIFT},WindowsAndMessaging::*}}};
+        Input::KeyboardAndMouse::{GetAsyncKeyState,GetLastInputInfo,IsWindowEnabled,LASTINPUTINFO,VK_SHIFT},WindowsAndMessaging::*}}};
 
 pub(super) const LEASE_MS:u64=8000;
-pub(super) const PREPARE_MS:u64=1250;
+// Preparation leaves Explorer visible. A slow view can still be handed off
+// while untouched, but a later click/keystroke must not take a window away.
+pub(super) const PREPARE_MS:u64=4000;
+pub(super) const HEARTBEAT_TIMEOUT_MS:u64=LEASE_MS+1000;
+const RESCAN_MS:u64=350;
+const INITIAL_PREPARE_MS:u64=1250;
 const MAX_LEASES:usize=16;
 const PROPERTY:windows::core::PCWSTR=windows::core::w!("ZSDesk.ExplorerVisibilityLease.v1");
 const CHANGED_STYLE:u32=WS_EX_LAYERED.0|WS_EX_TOOLWINDOW.0|WS_EX_APPWINDOW.0;
@@ -167,7 +172,9 @@ impl Connection {
     pub fn hide_supported(&self,id:u64)->Result<()>{send(&self.input,&Control::Hide(id))}
     pub fn restore(&self,id:u64){let _=send(&self.input,&Control::Restore(id));}
     pub fn commit(&self,lease:&Lease)->Result<()>{ensure!(self.active(lease),"来源窗口隐藏租约已结束");send(&self.input,&Control::Commit(lease.id))}
-    pub fn exited(&mut self)->bool{self.child.try_wait().ok().flatten().is_some()}
+    pub fn exited(&mut self)->bool{
+        self.reader.as_ref().is_none_or(JoinHandle::is_finished)||self.child.try_wait().ok().flatten().is_some()
+    }
 }
 fn send(input:&Arc<Mutex<Option<ChildStdin>>>,command:&Control)->Result<()>{
     let mut lock=input.lock().map_err(|_|anyhow::anyhow!("guard command lock"))?;let stream=lock.as_mut().context("guard stopped")?;
@@ -187,8 +194,39 @@ impl Drop for Connection {
 }
 
 fn preparation_live(lease:&Lease,stamp:u64)->bool{stamp>=lease.started&&stamp-lease.started<PREPARE_MS}
+fn input_after_start(started:u64,stamp:u64,last_input:u32)->bool{
+    // LASTINPUTINFO is a wrapping 32-bit tick; only compare ages within
+    // this short preparation, including a preparation spanning the wrap.
+    let age=stamp.saturating_sub(started);
+    age>INITIAL_PREPARE_MS && u64::from((stamp as u32).wrapping_sub(last_input))<age-INITIAL_PREPARE_MS
+}
+fn interrupted(lease:&Lease,stamp:u64)->bool{
+    if stamp.saturating_sub(lease.started)<=INITIAL_PREPARE_MS||unsafe{GetForegroundWindow()}!=lease.identity.hwnd(){return false;}
+    let mut info=LASTINPUTINFO{cbSize:std::mem::size_of::<LASTINPUTINFO>() as u32,..Default::default()};
+    unsafe{GetLastInputInfo(&mut info)}.as_bool()&&input_after_start(lease.started,stamp,info.dwTime)
+}
+type WindowKey=(isize,u32,u32);
+fn window_key(window:HWND)->WindowKey{
+    let mut pid=0;let tid=unsafe{GetWindowThreadProcessId(window,Some(&mut pid))};
+    (window.0 as isize,pid,tid)
+}
+fn browser_windows()->Vec<WindowKey>{
+    // Class-only lookup: no idle Shell COM, folder names or selection reads.
+    let mut windows=Vec::new();
+    for name in [windows::core::w!("CabinetWClass"),windows::core::w!("ExploreWClass")]{
+        let mut previous=None;
+        while let Ok(window)=unsafe{FindWindowExW(None,previous,name,None)}{
+            previous=Some(window);
+            if root_browser(window){windows.push(window_key(window));}
+        }
+    }
+    windows
+}
+fn missed_show(known:bool,visible:bool,gap:u64)->bool{
+    !known&&visible&&gap<=RESCAN_MS*4
+}
 struct Entry{lease:Lease,hidden:bool,closing:bool}
-struct Watcher{enabled:bool,heartbeat:u64,known:HashSet<(isize,u32,u32)>,entries:HashMap<u64,Entry>,serial:u64,output:SyncSender<Event>}
+struct Watcher{enabled:bool,heartbeat:u64,last_scan:u64,known:HashSet<WindowKey>,entries:HashMap<u64,Entry>,serial:u64,output:SyncSender<Event>}
 thread_local!{
     static WATCHER:RefCell<Option<Watcher>>=const{RefCell::new(None)};
     static COMMANDS:RefCell<Option<Receiver<Control>>>=const{RefCell::new(None)};
@@ -210,13 +248,19 @@ impl Watcher {
     fn emit(&self,event:Event)->bool{self.output.try_send(event).is_ok()}
     fn enable(&mut self,enabled:bool){
         self.heartbeat=now();if self.enabled==enabled{return;}self.restore_all("disabled");self.known.clear();self.enabled=enabled;
-        if enabled{
-            unsafe extern "system" fn baseline(window:HWND,parameter:LPARAM)->BOOL{
-                if root_browser(window){let mut pid=0;let tid=unsafe{GetWindowThreadProcessId(window,Some(&mut pid))};
-                    unsafe{(*(parameter.0 as*mut HashSet<(isize,u32,u32)>)).insert((window.0 as isize,pid,tid));}}
-                true.into()
-            }
-            let _=unsafe{EnumWindows(Some(baseline),LPARAM((&mut self.known as*mut HashSet<(isize,u32,u32)>)as isize))};
+        if enabled{self.known.extend(browser_windows());self.last_scan=now();}
+    }
+    fn reconcile(&mut self,stamp:u64){
+        let gap=stamp.saturating_sub(self.last_scan);
+        if !self.enabled||gap<RESCAN_MS{return;}
+        self.last_scan=stamp;
+        // SHOW and foreground notifications are best effort. Never reinterpret
+        // a pre-existing window, a bypassed one, or a resume gap as a new open.
+        for key in browser_windows(){
+            let window=HWND(key.0 as *mut _);
+            if missed_show(self.known.contains(&key),unsafe{IsWindowVisible(window)}.as_bool(),gap){
+                self.observe(EVENT_OBJECT_SHOW,window);
+            }else if gap>RESCAN_MS*4{self.known.insert(key);}
         }
     }
     fn observe(&mut self,event:u32,window:HWND){
@@ -237,7 +281,7 @@ impl Watcher {
                 else{refresh_frame(window);}
             }return;
         }
-        let mut pid=0;let tid=unsafe{GetWindowThreadProcessId(window,Some(&mut pid))};
+        let (_,pid,tid)=window_key(window);
         if self.known.contains(&(key,pid,tid)){return;}
         let bypass = shift_down();
         // A pre-show activation can arrive while the new frame is disabled.
@@ -261,16 +305,14 @@ impl Watcher {
             Control::Hide(id)=>{
                 let Some(entry)=self.entries.get_mut(&id)else{return true;};
                 if entry.hidden||!self.enabled{return true;}
-                if !preparation_live(&entry.lease,now()){self.remove(id,"preparation-expired");return true;}
+                let stamp=now();
+                if !preparation_live(&entry.lease,stamp)||interrupted(&entry.lease,stamp){self.remove(id,"preparation-expired");return true;}
                 // The one and only clock start for an actual hidden window.
                 entry.lease.started=now();entry.lease.deadline=entry.lease.started.saturating_add(LEASE_MS);
                 if hide(&entry.lease){entry.hidden=true;let event=Event::Hidden(entry.lease.clone());
                     if !self.emit(event){self.remove(id,"event-channel-full");}}
                 else{
-                    // Initialization may change the owner/enabled/style bits
-                    // between activation and show. Retry on the next show.
-                    let identity=entry.lease.identity.clone();
-                    self.known.remove(&(identity.window,identity.pid,identity.thread));
+                    // Never retry a visible ineligible window on a later scan.
                     self.remove(id,"ineligible");
                 }
             },
@@ -298,7 +340,7 @@ impl Watcher {
     fn restore_all(&mut self,reason:&str){let ids:Vec<_>=self.entries.keys().copied().collect();for id in ids{self.remove(id,reason);}}
     fn expire(&mut self){
         let stamp=now();let ids:Vec<_>=self.entries.iter().filter_map(|(id,entry)|
-            (!(if entry.hidden{entry.lease.live_at(stamp)}else{preparation_live(&entry.lease,stamp)})||!basic_identity_matches(&entry.lease.identity)||shift_down()
+            (!(if entry.hidden{entry.lease.live_at(stamp)}else{preparation_live(&entry.lease,stamp)&&!interrupted(&entry.lease,stamp)})||!basic_identity_matches(&entry.lease.identity)||shift_down()
                 ||modal(entry.lease.identity.hwnd())||native_tab_count(entry.lease.identity.hwnd())>1).then_some(*id)).collect();
         for id in ids{self.remove(id,"lease-expired-or-interrupted");}
         self.known.retain(|(handle,pid,tid)|{
@@ -333,21 +375,28 @@ fn run_guard()->Result<()>{
         let mut stream=std::io::stdout().lock();for event in events{if serde_json::to_writer(&mut stream,&event).is_err()
             ||stream.write_all(b"\n").is_err()||stream.flush().is_err(){break;}}output_dead.store(true,Ordering::Release);
     })?;
-    WATCHER.with(|slot|*slot.borrow_mut()=Some(Watcher{enabled:false,heartbeat:now(),known:HashSet::new(),entries:HashMap::new(),serial:1,output}));
+    WATCHER.with(|slot|*slot.borrow_mut()=Some(Watcher{enabled:false,heartbeat:now(),last_scan:0,known:HashSet::new(),entries:HashMap::new(),serial:1,output}));
     COMMANDS.with(|slot|*slot.borrow_mut()=Some(commands));
-    struct Hooks(Vec<HWINEVENTHOOK>);impl Drop for Hooks{fn drop(&mut self){for hook in self.0.drain(..){unsafe{UnhookWinEvent(hook);}}}}
+    struct Hooks(Vec<HWINEVENTHOOK>);impl Drop for Hooks{fn drop(&mut self){for hook in self.0.drain(..){unsafe{let _=UnhookWinEvent(hook);}}}}
     struct Recovery;impl Drop for Recovery{fn drop(&mut self){WATCHER.with(|slot|{if let Some(mut watcher)=slot.borrow_mut().take(){watcher.restore_all("guard-exit");}});}}
     let _recovery=Recovery;let mut hooks=Hooks(Vec::new());
-    let _early=crate::early_window_hook::Hook::install(windows::core::w!("ZSDesk.EarlyExplorer.Guard"),Some(early_message),true)?;
+    // Out-of-context events and reconciliation still work without the
+    // optional early notification (e.g. during an application upgrade).
+    let _early=crate::early_window_hook::Hook::install(windows::core::w!("ZSDesk.EarlyExplorer.Guard"),Some(early_message),true).ok();
     for event in [EVENT_SYSTEM_FOREGROUND,EVENT_OBJECT_SHOW,EVENT_OBJECT_DESTROY]{
         let hook=unsafe{SetWinEventHook(event,event,None,Some(event_hook),0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS)};
-        ensure!(!hook.0.is_null(),"Explorer event hook unavailable");hooks.0.push(hook);
+        if !hook.0.is_null(){hooks.0.push(hook);}
     }
     while !disconnected.load(Ordering::Acquire)&&unsafe{WaitForSingleObject(parent.0,0)}==windows::Win32::Foundation::WAIT_TIMEOUT{
         if !process_commands(){break;}
-        let mut message=MSG::default();while unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
+        let mut message=MSG::default();for _ in 0..256{
+            if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}
+            unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}
+        }
         let healthy=WATCHER.with(|slot|{if let Some(watcher)=slot.borrow_mut().as_mut(){watcher.expire();
-            !watcher.enabled||now().saturating_sub(watcher.heartbeat)<LEASE_MS+1000}else{false}});
+            let stamp=now();let live=!watcher.enabled||stamp.saturating_sub(watcher.heartbeat)<HEARTBEAT_TIMEOUT_MS;
+            if live{watcher.reconcile(stamp);} live
+        }else{false}});
         // A live host can still have a stuck coordinator. Stop intercepting
         // new windows until that coordinator returns and establishes a new
         // guarded connection; already-hidden windows have a fixed deadline.
@@ -359,6 +408,23 @@ fn run_guard()->Result<()>{
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn recovery_only_admits_unseen_visible_windows_during_continuous_monitoring(){
+        assert!(missed_show(false,true,RESCAN_MS));
+        assert!(!missed_show(true,true,RESCAN_MS));
+        assert!(!missed_show(false,false,RESCAN_MS));
+        assert!(!missed_show(false,true,86_400_000));
+        assert!(!missed_show(true,true,86_400_000));
+    }
+    #[test]fn slow_visible_preparation_is_bounded_and_respects_input_across_tick_wrap(){
+        let start=u64::from(u32::MAX)-1400;
+        let lease=Lease{id:1,identity:Identity{window:1,pid:1,thread:1,created:1},original_style:0,
+            started:start,deadline:start+LEASE_MS,foreground:false};
+        assert!(preparation_live(&lease,start+2000));
+        assert!(!preparation_live(&lease,start+PREPARE_MS));
+        assert!(!input_after_start(start,start+2000,(start-100) as u32));
+        assert!(!input_after_start(start,start+2000,(start+1000) as u32));
+        assert!(input_after_start(start,start+2000,(start+1500) as u32));
+    }
     #[test]fn absolute_lease_deadline_cannot_be_extended_by_late_results(){
         let lease=Lease{id:1,identity:Identity{window:1,pid:1,thread:1,created:1},original_style:0,started:100,deadline:900,foreground:false};
         assert!(lease.live_at(100));assert!(lease.live_at(899));assert!(!lease.live_at(900));assert!(!lease.live_at(99));
@@ -396,7 +462,7 @@ fn run_guard()->Result<()>{
         unsafe{SetPropW(window,PROPERTY,Some(HANDLE(lease.id as usize as*mut _)))?;
             SetWindowLongPtrW(window,GWL_EXSTYLE,hidden_style(original)as isize);
             SetLayeredWindowAttributes(window,COLORREF(0),0,LWA_ALPHA)?;}
-        let(tx,rx)=mpsc::sync_channel(8);let mut watcher=Watcher{enabled:true,heartbeat:now(),known:HashSet::new(),
+        let(tx,rx)=mpsc::sync_channel(8);let mut watcher=Watcher{enabled:true,heartbeat:now(),last_scan:0,known:HashSet::new(),
             entries:HashMap::from([(lease.id,Entry{lease:lease.clone(),hidden:true,closing:false})]),serial:42,output:tx};
         watcher.expire();assert!(watcher.entries.is_empty());assert!(matches!(rx.try_recv(),Ok(Event::Restored{lease:42,..})));
         assert_eq!(unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32&CHANGED_STYLE,original&CHANGED_STYLE);

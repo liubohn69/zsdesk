@@ -133,8 +133,15 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
     let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,None,None,Some(module),Some((&mut*state as*mut State).cast()))}?;
     struct Window(HWND);impl Drop for Window{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){let _=unsafe{DestroyWindow(self.0)};}}}let _window=Window(hwnd);
     state.persistent=configure(hwnd,&mut state)?;let listener=instance.listen_native(hwnd,EVENT)?;
+    let mut forwarder=crate::explorer_forwarder::Bridge::start(&state.profile)?;
     unsafe{SetTimer(Some(hwnd),LIFETIME_TIMER,250,None);}
-    let mut msg=MSG::default();while unsafe{GetMessageW(&mut msg,None,0,0)}.0>0{unsafe{let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}
+    let mut msg=MSG::default();while unsafe{GetMessageW(&mut msg,None,0,0)}.0>0{
+        if msg.hwnd==hwnd&&msg.message==WM_TIMER&&msg.wParam.0==LIFETIME_TIMER{
+            if let Some(bridge)=forwarder.as_mut(){bridge.poll();}
+        }
+        unsafe{let _=TranslateMessage(&msg);DispatchMessageW(&msg);}
+    }
+    drop(forwarder);
     drop(listener);zsdesk_windows::shell::file_transfer::persist_thread_clipboard()?;Ok(())
 }
 

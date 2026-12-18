@@ -1,11 +1,13 @@
 //! Event-driven forwarding of newly created, single-tab Explorer folder windows.
 //! Visibility is leased by a separate, bounded recovery process; Shell COM can
 //! block without leaving the source invisible. Existing windows are untouched.
-use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},thread::{self,JoinHandle},time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::Arc,thread,time::{Duration,Instant}};
 use anyhow::{ensure,Context,Result};
 use windows::{core::{Interface,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::{Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_LOCAL_SERVER,COINIT_APARTMENTTHREADED},DataExchange::COPYDATASTRUCT,Variant::VARIANT},UI::{Shell::{IShellWindows,IWebBrowser2,IShellFolderViewDual,Folder2,ShellWindows},WindowsAndMessaging::*}}};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 mod visibility_guard;
+mod supervisor;
+pub use supervisor::Bridge;
 use visibility_guard::{Connection,Event,Lease};
 
 /// Invoke before application startup so the recovery helper does not enter the
@@ -530,117 +532,130 @@ fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candi
     Ok(())
 }
 
-pub struct Bridge{stop:Arc<AtomicBool>,worker:Option<JoinHandle<()>>}
-impl Bridge{
-    pub fn start(profile:&Path)->Result<Option<Self>>{
-        if !same_path(&std::path::absolute(profile)?,&std::path::absolute(crate::storage::config_path())?){return Ok(None);}
-        let profile=profile.to_path_buf();let stop=Arc::new(AtomicBool::new(false));let signal=stop.clone();
-        let worker=thread::Builder::new().name("zsdesk-explorer-forwarding".into()).stack_size(512*1024).spawn(move||{
-            if unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)}.is_err(){return;}let _apartment=Apartment;
-            let mut shell:Option<IShellWindows>=None;let mut guard:Option<Connection>=None;
-            let mut candidates=std::collections::BTreeMap::<u64,Candidate>::new();let mut enabled=false;
-            let mut dispatch=Dispatch::default();
-            let mut refresh=Instant::now()-Duration::from_secs(3);let mut heartbeat=Instant::now();let mut forwarded=0u64;
-            while !signal.load(Ordering::Acquire){
-                if refresh.elapsed()>=Duration::from_secs(2){
-                    enabled=self::enabled(&profile);
-                    refresh=Instant::now();
-                    if !enabled{guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);}
-                    else if guard.is_none(){
-                        match Connection::spawn().and_then(|connection|{connection.enable(true)?;Ok(connection)}){
-                            Ok(connection)=>{write_status(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
-                            Err(error)=>write_status(&profile,false,forwarded,Some(&format!("{error:#}")),None),
-                        }
-                    }
+fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
+    if unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)}.is_err(){return;}let _apartment=Apartment;
+    let _cancellation=signal.enable_cancellation();
+    let mut shell:Option<IShellWindows>=None;let mut guard:Option<Connection>=None;
+    let mut candidates=std::collections::BTreeMap::<u64,Candidate>::new();let mut enabled=false;
+    let mut dispatch=Dispatch::default();
+    let mut refresh=Instant::now()-Duration::from_secs(3);let mut heartbeat=Instant::now();let mut forwarded=0u64;
+    while signal.pulse(){
+        if refresh.elapsed()>=Duration::from_secs(2){
+            enabled=self::enabled(&profile);
+            if signal.stopped(){break;}
+            refresh=Instant::now();
+            if !enabled{guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);}
+            else if guard.is_none(){
+                match Connection::spawn().and_then(|connection|{connection.enable(true)?;Ok(connection)}){
+                    Ok(connection)=>{write_status(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
+                    Err(error)=>write_status(&profile,false,forwarded,Some(&format!("{error:#}")),None),
                 }
-                // A temporary session must not reopen ZSDesk after its last window closes.
-                if enabled&&find_target(&profile).is_none()&&!owns_integration(&profile){
-                    enabled=false;guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);
-                }
-                if enabled{
-                    if guard.as_mut().is_some_and(Connection::exited){guard.take();shell=None;candidates.clear();
-                        write_status(&profile,false,forwarded,Some("窗口可见性守护已退出，系统窗口保持可见"),None);}
-                    if let Some(guard)=&guard{
-                        if heartbeat.elapsed()>=Duration::from_millis(250){let _=guard.heartbeat();heartbeat=Instant::now();}
-                        for event in guard.events(){match event{
-                            Event::Prepared(lease)=>{candidates.insert(lease.id,Candidate::new(lease));},
-                            Event::Hidden(lease)=>{if let Some(candidate)=candidates.get_mut(&lease.id){candidate.lease=lease;candidate.hidden=true;}},
-                            Event::Closed{lease}=>{candidates.remove(&lease);forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));},
-                            Event::Restored{lease,reason}=>{
-                                let Some(candidate)=candidates.remove(&lease) else { continue; };
-                                if !candidate.hidden { continue; }
-                                let stage=match candidate {
-                                    c if c.committed=>"waiting-for-source-close",
-                                    c if c.confirmed=>"observing-late-selection",
-                                    c if c.sent.is_some()=>"waiting-for-destination-confirmation",
-                                    c if c.launched=>"waiting-for-destination-window",
-                                    c if c.first.is_some()=>"waiting-for-stable-target",
-                                    _=>"waiting-for-source-folder",
-                                };
-                                let error=format!("系统窗口已恢复：{reason} ({stage})");
-                                write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));
-                                crate::window::diagnostics::record("explorer-forwarding",&error,None);
-                            },
-                        }}
-                        // The pipe reader can retire a lease before this worker receives
-                        // its terminal event. Keep its stage for diagnostics, but never
-                        // use an inactive lease for navigation or closing.
-                        candidates.retain(|_,c|visibility_guard::now()<c.lease.deadline.saturating_add(1000));
-                        // There is no idle Shell-window enumeration. WinEvent
-                        // notifications create bounded work only for new HWNDs.
-                        if !candidates.is_empty(){
-                            if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
-                            let requested:HashSet<_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
-                                .map(|candidate|candidate.lease.identity.window).collect();
-                            if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
-                                Ok(batch)=>{
-                                    let mut cancel=Vec::new();
-                                    for(id,candidate)in &mut candidates{
-                                        if !requested.contains(&candidate.lease.identity.window)||!guard.active(&candidate.lease){continue;}
-                                        if batch.multiple.contains(&candidate.lease.identity.window){cancel.push((*id,"多标签系统窗口保持独立".to_owned()));continue;}
-                                        if let Some(snapshot)=batch.views.iter().find(|view|view.window.0 as isize==candidate.lease.identity.window){
-                                            if !candidate.hidden {
-                                                // A successful snapshot identifies a supported folder.
-                                                // Wait for the guard's acknowledgement before dispatch.
-                                                if snapshot.pid==candidate.lease.identity.pid && supported_source(&snapshot.folder,&snapshot.selected) {
-                                                    let _=guard.hide_supported(*id);
-                                                }
-                                                continue;
-                                            }
-                                            if let Err(error)=update_candidate(&profile,guard,&mut dispatch,candidate,snapshot){cancel.push((*id,format!("{error:#}")));}
-                                        }else{
-                                            // A single busy enumeration breaks continuous stability.
-                                            // Keep the first-seen time unless the folder actually changes.
-                                            candidate.observed=None;
-                                        }
-                                    }
-                                    for(id,error)in cancel{guard.restore(id);candidates.remove(&id);write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
-                                },
-                                Err(error)=>{for id in candidates.keys(){guard.restore(*id);}candidates.clear();shell=None;
-                                    write_status(&profile,true,forwarded,Some(&format!("{error:#}")),Some(guard.pid()));},
-                            }}
-                        }
-                    }
-                }
-                if candidates.is_empty() { dispatch = Dispatch::default(); }
-                // Each pass crosses process boundaries. Once a folder is
-                // confirmed we only need to catch a late /select, not poll at 200 Hz.
-                let interval = if candidates.is_empty() { 25 }
-                    else if candidates.values().all(|c| !c.hidden || c.confirmed || c.committed) { 80 }
-                    else { 20 };
-                thread::sleep(Duration::from_millis(interval));
             }
-            // Dropping the connection requests restoration before the helper
-            // exits; a host crash is independently detected by that helper.
-            drop(guard);
-        })?;
-        Ok(Some(Self{stop,worker:Some(worker)}))
+        }
+        // A temporary session must not reopen ZSDesk after its last window closes.
+        if enabled&&find_target(&profile).is_none()&&!owns_integration(&profile){
+            enabled=false;guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);
+        }
+        if enabled{
+            let beat=heartbeat.elapsed()>=Duration::from_millis(250);
+            if guard.as_mut().is_some_and(|g|g.exited()||(beat&&g.heartbeat().is_err())){
+                guard.take();shell=None;candidates.clear();
+                let reason="窗口可见性守护已断开，正在重新连接";
+                write_status(&profile,false,forwarded,Some(reason),None);
+                crate::window::diagnostics::record("explorer-forwarding","guard-disconnected",None);
+                // Keep the two-second retry cadence if startup itself fails.
+            }
+            if let Some(guard)=&guard{
+                if beat{heartbeat=Instant::now();}
+                for event in guard.events(){match event{
+                    Event::Prepared(lease)=>{candidates.insert(lease.id,Candidate::new(lease));},
+                    Event::Hidden(lease)=>{if let Some(candidate)=candidates.get_mut(&lease.id){candidate.lease=lease;candidate.hidden=true;}},
+                    Event::Closed{lease}=>{candidates.remove(&lease);forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));},
+                    Event::Restored{lease,reason}=>{
+                        let Some(candidate)=candidates.remove(&lease) else { continue; };
+                        if !candidate.hidden {
+                            if reason=="lease-expired-or-interrupted"||reason=="preparation-expired"{
+                                crate::window::diagnostics::record("explorer-forwarding","source-not-ready-or-interrupted",None);
+                            }
+                            continue;
+                        }
+                        let stage=match candidate {
+                            c if c.committed=>"waiting-for-source-close",
+                            c if c.confirmed=>"observing-late-selection",
+                            c if c.sent.is_some()=>"waiting-for-destination-confirmation",
+                            c if c.launched=>"waiting-for-destination-window",
+                            c if c.first.is_some()=>"waiting-for-stable-target",
+                            _=>"waiting-for-source-folder",
+                        };
+                        let error=format!("系统窗口已恢复：{reason} ({stage})");
+                        write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));
+                        crate::window::diagnostics::record("explorer-forwarding",&error,None);
+                    },
+                }}
+                // The pipe reader can retire a lease before this worker receives
+                // its terminal event. Keep its stage for diagnostics, but never
+                // use an inactive lease for navigation or closing.
+                candidates.retain(|_,c|visibility_guard::now()<c.lease.deadline.saturating_add(1000));
+                // No idle Shell COM enumeration. Each burst starts with
+                // a fresh collection, including after sleep or a Shell restart.
+                if !candidates.is_empty(){
+                    if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
+                    let requested:HashSet<_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
+                        .map(|candidate|candidate.lease.identity.window).collect();
+                    if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
+                        Ok(batch)=>{
+                            if signal.stopped(){break;}
+                            let mut cancel=Vec::new();
+                            for(id,candidate)in &mut candidates{
+                                if !requested.contains(&candidate.lease.identity.window)||!guard.active(&candidate.lease){continue;}
+                                if batch.multiple.contains(&candidate.lease.identity.window){cancel.push((*id,"多标签系统窗口保持独立".to_owned()));continue;}
+                                if let Some(snapshot)=batch.views.iter().find(|view|view.window.0 as isize==candidate.lease.identity.window){
+                                    if !candidate.hidden {
+                                        // A successful snapshot identifies a supported folder.
+                                        // Wait for the guard's acknowledgement before dispatch.
+                                        if snapshot.pid==candidate.lease.identity.pid && supported_source(&snapshot.folder,&snapshot.selected) {
+                                            let _=guard.hide_supported(*id);
+                                        }
+                                        continue;
+                                    }
+                                    if let Err(error)=update_candidate(&profile,guard,&mut dispatch,candidate,snapshot){cancel.push((*id,format!("{error:#}")));}
+                                }else{
+                                    // A single busy enumeration breaks continuous stability.
+                                    // Keep the first-seen time unless the folder actually changes.
+                                    candidate.observed=None;
+                                }
+                            }
+                            for(id,error)in cancel{guard.restore(id);candidates.remove(&id);write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
+                        },
+                        Err(error)=>{
+                            // Reconnect on the next pass within the original deadlines.
+                            // Never replay a sent request or extend an existing lease.
+                            shell=None;
+                            for candidate in candidates.values_mut(){candidate.observed=None;}
+                            crate::window::diagnostics::record("explorer-forwarding","shell-reconnect",
+                                error.downcast_ref::<windows::core::Error>().map(|e|e.code().0));
+                        },
+                    }}
+                }
+            }
+        }
+        if candidates.is_empty() { shell=None;dispatch = Dispatch::default(); }
+        // Each pass crosses process boundaries. Once a folder is
+        // confirmed we only need to catch a late /select, not poll at 200 Hz.
+        let interval = if candidates.is_empty() { 25 }
+            else if candidates.values().all(|c| !c.hidden && visibility_guard::now().saturating_sub(c.lease.started)>1000) { 250 }
+            else if candidates.values().all(|c| !c.hidden || c.confirmed || c.committed) { 80 }
+            else { 20 };
+        thread::sleep(Duration::from_millis(interval));
     }
+    // Dropping the connection requests restoration before the helper
+    // exits; a host crash is independently detected by that helper.
+    drop(guard);
 }
-impl Drop for Bridge{fn drop(&mut self){self.stop.store(true,Ordering::Release);if self.worker.as_ref().is_some_and(JoinHandle::is_finished){if let Some(worker)=self.worker.take(){let _=worker.join();}}}}
 fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
     if let Ok(bytes)=serde_json::to_vec(&serde_json::json!({"schema":2,"pid":std::process::id(),"active":active,"forwarded":forwarded,
-        "last_error":error,"visibility_guard_pid":guard_pid,"maximum_hidden_ms":visibility_guard::LEASE_MS,"selection_settle_ms":EMPTY_STABLE_MS,
+        "last_error":error,"visibility_guard_pid":guard_pid,"maximum_hidden_ms":visibility_guard::LEASE_MS,
+        "maximum_prepare_ms":visibility_guard::PREPARE_MS,"selection_settle_ms":EMPTY_STABLE_MS,
         "empty_observation_ms":MAX_EMPTY_OBSERVATION_MS,"empty_verify_budget_ms":EMPTY_VERIFY_BUDGET_MS,"selected_observation_ms":SELECTED_OBSERVATION_MS,
         "selection_stable_ms":SELECTION_STABLE_MS,"minimum_close_budget_ms":CLOSE_RESERVE_MS})){
         let _=crate::quick_search::control::atomic_write(&profile.with_file_name("explorer-forwarding-status.json"),&bytes);
