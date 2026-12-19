@@ -31,9 +31,12 @@ use windows::{
 use crate::flyout_layout::{self as geometry, Anchor, Bounds, LevelLayout, Measured, Metrics, RowKind};
 use crate::gfx::{Align, Canvas, Color, Gfx, RectF, Surface, TextStyle};
 
-/// A Fluent glyph shown in the icon column; `accent` draws it in the accent color.
+/// Menu decorations are drawn independently of the command label and ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Glyph { pub code: &'static str, pub accent: bool }
+pub enum Glyph {
+    Fluent { code: &'static str, accent: bool },
+    Bookmark(zsdesk_core::model::explorer::BookmarkColor),
+}
 
 /// One menu entry. Labels may contain `&` mnemonics and a `\t` accelerator.
 #[derive(Clone, Debug)]
@@ -131,6 +134,7 @@ struct Text { label: String, mnemonic: Option<char>, accelerator: String }
 
 struct Level<'a> {
     items: &'a [FlyoutItem],
+    bookmarks: bool,
     texts: Vec<Text>,
     hwnd: HWND,
     body: Bounds,
@@ -211,6 +215,10 @@ fn monitor_at(point: POINT) -> (Bounds, u32) {
 enum Place { Root(Anchor), Beside { parent: Bounds, item_top: i32 } }
 
 fn open_level<'a>(gfx: &Gfx, owner: HWND, items: &'a [FlyoutItem], place: Place) -> Option<Level<'a>> {
+    make_level(gfx,owner,items,place,None,false)
+}
+
+fn make_level<'a>(gfx:&Gfx,owner:HWND,items:&'a [FlyoutItem],place:Place,reuse:Option<HWND>,bookmarks:bool)->Option<Level<'a>>{
     if items.is_empty() || !register_class() { return None; }
     let reference = match place {
         Place::Root(Anchor::Point { x, y }) => POINT { x, y },
@@ -227,33 +235,48 @@ fn open_level<'a>(gfx: &Gfx, owner: HWND, items: &'a [FlyoutItem], place: Place)
         let (label, mnemonic, accelerator) = geometry::parse_label(item.label());
         Text { label, mnemonic, accelerator }
     }).collect();
-    let measured: Vec<Measured> = texts.iter().map(|text| Measured {
+    let measured: Vec<Measured> = if bookmarks{Vec::new()}else{texts.iter().map(|text| Measured {
         label: gfx.measure(&text.label, &text_style, 4096.0).0,
         accelerator: if text.accelerator.is_empty() { 0.0 } else { gfx.measure(&text.accelerator, &accelerator_style, 4096.0).0 },
-    }).collect();
+    }).collect()};
     let kinds: Vec<RowKind> = items.iter().map(FlyoutItem::kind).collect();
     let icon_column = items.iter().any(|item| item.glyph().is_some() || item.checked());
     let has_submenu = items.iter().any(|item| matches!(item, FlyoutItem::Submenu { .. }));
-    let layout = geometry::layout(&kinds, &measured, icon_column, has_submenu, metrics);
-    let width = layout.width.ceil() as i32;
-    let height = geometry::body_height(&layout, work);
+    let mut layout = geometry::layout(&kinds, &measured, icon_column, has_submenu, metrics);
+    let mut height=geometry::body_height(&layout,work);
+    if bookmarks {
+        // A constant width avoids measuring every filename or making the
+        // popup jump horizontally as the pointer crosses neighbouring tabs.
+        layout.width=metrics.px(244.).min(work.width().max(1) as f32);
+        height=height.min(metrics.px(456.) as i32);
+        if let Place::Root(Anchor::Below(button))=place {
+            let below=work.bottom-button.bottom-metrics.px(geometry::ANCHOR_GAP_DIP) as i32;
+            if below>=metrics.px(110.) as i32 {height=height.min(below);}
+        }
+    }
+    let width=layout.width.ceil() as i32;
     let (x, y) = match place {
         Place::Root(anchor) => geometry::place_root(anchor, width, height, work, metrics),
         Place::Beside { parent, item_top } => geometry::place_submenu(parent, item_top, width, height, work, metrics),
     };
     let body = Bounds::new(x, y, x + width, y + height);
     let shadow = metrics.px(geometry::SHADOW_DIP) as i32;
-    let instance = unsafe { GetModuleHandleW(None) }.ok()?;
-    let hwnd = unsafe { CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASS, w!(""), WS_POPUP,
-        x - shadow, y - shadow, width + shadow * 2, height + shadow * 2, Some(owner), None, Some(instance.into()), None) }.ok()?;
-    Some(Level { items, texts, hwnd, body, layout, metrics, scroll: 0.0, highlight: None, pressed: false, open_child: None, surface: None })
+    let hwnd=if let Some(existing)=reuse{existing}else{
+        let instance = unsafe { GetModuleHandleW(None) }.ok()?;
+        unsafe { CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASS, w!(""), WS_POPUP,
+            x - shadow, y - shadow, width + shadow * 2, height + shadow * 2, Some(owner), None, Some(instance.into()), None) }.ok()?
+    };
+    Some(Level { items, bookmarks, texts, hwnd, body, layout, metrics, scroll: 0.0, highlight: None, pressed: false, open_child: None, surface: None })
 }
 
 fn present(level: &mut Level, gfx: &Gfx, colors: &Palette) {
     let shadow = level.metrics.px(geometry::SHADOW_DIP) as i32;
     let (width, height) = (level.body.width() + shadow * 2, level.body.height() + shadow * 2);
     let mut surface = level.surface.take();
-    if Surface::ensure(&mut surface, width, height).is_none() { return; }
+    // The bookmark dropdown is resized in place. Keep the largest backing
+    // store of this menu session when switching between short and long lists.
+    if !(level.bookmarks && surface.as_ref().is_some_and(|s|s.width==width && s.height>=height))
+        && Surface::ensure(&mut surface, width, height).is_none() { return; }
     let Some(target) = surface.as_ref() else { return };
     let drawn = gfx.draw(target, |canvas| paint(canvas, level, colors));
     if drawn.is_ok() {
@@ -311,6 +334,20 @@ fn paint(cv: &Canvas, level: &Level, colors: &Palette) {
         let plate = RectF::new(body.x + inset, y + m.px(2.0), body.w - inset * 2.0, row.h - m.px(4.0));
         let active = level.highlight == Some(index) || level.open_child == Some(index);
         let color = if enabled { colors.text } else { colors.disabled };
+        if level.bookmarks {
+            // One compact row, including its icon and all horizontal padding,
+            // is a single hover target. Never open a second window on the right.
+            if active {cv.round(plate,m.px(6.),if level.pressed{colors.pressed}else{colors.hover});}
+            let icon=RectF::new(body.x+m.px(13.),y,m.px(16.),row.h);
+            match item.glyph() {
+                Some(Glyph::Bookmark(tint))=>cv.bookmark_folder(icon,tint),
+                Some(Glyph::Fluent{code,accent})=>cv.glyph(code,icon,m.px(14.),if accent{colors.accent}else{colors.secondary}),
+                _=>{}
+            }
+            let left=body.x+m.px(39.);
+            cv.text(&level.texts[index].label,RectF::new(left,y,body.right()-left-m.px(13.),row.h),&TextStyle::ui(m.px(13.)),color);
+            continue;
+        }
         let icon = RectF::new(body.x + inset + content_left, y, m.px(geometry::ICON_DIP), row.h);
         let right = plate.right() - content_right - chevron_space;
         let text = &level.texts[index];
@@ -348,8 +385,10 @@ fn paint(cv: &Canvas, level: &Level, colors: &Palette) {
             }
         }
         if !item.checked(){
-            if let Some(glyph)=item.glyph(){
-                cv.glyph(glyph.code,icon,m.px(geometry::ICON_DIP),if glyph.accent&&enabled{colors.accent}else{color});
+            match item.glyph(){
+                Some(Glyph::Bookmark(tint))=>cv.bookmark_folder(icon,tint),
+                Some(Glyph::Fluent{code,accent})=>cv.glyph(code,icon,m.px(geometry::ICON_DIP),if accent&&enabled{colors.accent}else{color}),
+                None=>{}
             }
         }
         if !text.accelerator.is_empty() {
@@ -489,7 +528,7 @@ fn mnemonic(levels: &mut Vec<Level>, character: char, gfx: &Gfx, colors: &Palett
 /// clicking elsewhere, Alt, Esc or losing the foreground dismisses it.
 pub fn track(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool) -> Option<usize> {
     if items.is_empty() || is_open() { return None; }
-    let result=run(owner, items, anchor, dark, &[]).map(|(id, _)| id);
+    let result=run(owner, items, anchor, dark, &[],None).map(|(id, _)| id);
     release_thread_resources();
     result
 }
@@ -503,7 +542,7 @@ pub fn track_persistent(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark:
     let mut current = items.to_vec();
     let mut path = Vec::new();
     let result=loop {
-        let Some((id, chosen))=run(owner, &current, anchor, dark, &path) else{break None;};
+        let Some((id, chosen))=run(owner, &current, anchor, dark, &path,None) else{break None;};
         match apply(id) {
             Some(next) if !next.is_empty() => { current = next; path = chosen; }
             _ => break Some(id),
@@ -520,11 +559,59 @@ fn open_path(levels: &[Level]) -> Vec<usize> {
     path
 }
 
-fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[usize]) -> Option<(usize, Vec<usize>)> {
+/// All bookmark levels live in one captured popup. Page indices occupy the
+/// first part of the command ID space, other IDs are returned to the caller.
+#[derive(Default)]
+pub struct BookmarkPage {
+    pub items: Vec<FlyoutItem>,
+    pub back: Option<usize>,
+    pub edit: Vec<Option<usize>>,
+}
+/// Materialize only the menu being displayed. A slow folder can return a
+/// placeholder and replace it once the worker has produced a complete list.
+pub trait BookmarkPages {
+    fn get(&self, page:usize)->Option<&BookmarkPage>;
+    fn poll(&self, page:usize)->bool;
+}
+pub struct BookmarkDropdown<'a> {
+    pub pages: &'a dyn BookmarkPages,
+    pub zones: &'a [(Bounds,usize)],
+    pub start: usize,
+    pub on_switch: &'a mut dyn FnMut(usize),
+}
+pub fn track_bookmarks(owner:HWND,anchor:Anchor,dark:bool,mut menu:BookmarkDropdown<'_>)->Option<usize>{
+    let first=&menu.pages.get(menu.start)?.items;
+    if first.is_empty()||is_open(){return None;}
+    let result=run(owner,first,anchor,dark,&[],Some(&mut menu)).map(|pair|pair.0);
+    release_thread_resources();
+    result
+}
+
+fn replace_bookmark_page<'a>(level:&mut Level<'a>,items:&'a [FlyoutItem],anchor:Anchor,owner:HWND,gfx:&Gfx)->bool{
+    let Some(mut next)=make_level(gfx,owner,items,Place::Root(anchor),Some(level.hwnd),true)else{return false;};
+    next.surface=level.surface.take();
+    *level=next;
+    true
+}
+fn switch_target(zones:&[(Bounds,usize)],point:POINT)->Option<usize>{
+    zones.iter().find(|(r,_)|r.contains(point.x,point.y)).map(|z|z.1)
+}
+#[test]
+fn sibling_categories_switch_only_inside_a_registered_button(){
+    let zones=[(Bounds::new(10,2,90,28),17),(Bounds::new(98,2,186,28),23)];
+    assert_eq!(switch_target(&zones,POINT{x:130,y:12}),Some(23));
+    assert_eq!(switch_target(&zones,POINT{x:91,y:12}),None);
+    assert_eq!(switch_target(&zones,POINT{x:115,y:28}),None);
+    assert_eq!(switch_target(&[],POINT{x:19,y:11}),None);
+}
+fn run<'a>(owner:HWND, items:&'a [FlyoutItem], mut anchor:Anchor, dark:bool, reopen:&[usize],mut bookmarks:Option<&mut BookmarkDropdown<'a>>) -> Option<(usize, Vec<usize>)> {
     let gfx = graphics()?;
     let profile = profile();
     let colors = if dark { &profile.dark } else { &profile.light };
-    let mut levels = vec![open_level(&gfx, owner, items, Place::Root(anchor))?];
+    let mut page=bookmarks.as_ref().map_or(0,|menu|menu.start);
+    let mut top_page=page;
+    let mut bookmark_positions=std::collections::HashMap::<usize,(f32,Option<usize>)>::new();
+    let mut levels=vec![make_level(&gfx,owner,items,Place::Root(anchor),None,bookmarks.is_some())?];
     ACTIVE.with(|active| active.set(true));
     CANCEL.with(|cancel| cancel.set(false));
     struct Reset;
@@ -561,7 +648,13 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
         let status = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
         if status == 0 { unsafe { PostQuitMessage(msg.wParam.0 as i32) }; break; }
         if status == -1 { break; }
-        let point = msg.pt;
+        let mut point = msg.pt;
+        // A move queued on the owner before capture still carries its original
+        // client coordinates. Hit-test that position even if the popup moved.
+        if bookmarks.is_some() && msg.message==WM_MOUSEMOVE && msg.hwnd==owner {
+            let mut client=POINT{x:msg.lParam.0 as i16 as i32,y:(msg.lParam.0>>16) as i16 as i32};
+            if unsafe{windows::Win32::Graphics::Gdi::ClientToScreen(owner,&mut client)}.as_bool(){point=client;}
+        }
         let step = match msg.message {
             WM_MOUSEMOVE => {
                 if !armed && ((point.x - start.x).abs() > drag.0 || (point.y - start.y).abs() > drag.1) { armed = true; }
@@ -570,10 +663,25 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
                     let before = levels[depth].highlight;
                     set_highlight(&mut levels[depth], row, &gfx, colors);
                     let now = levels[depth].highlight;
-                    if now != before {
+                    if now != before && bookmarks.is_none() {
                         // Opening or switching submenus waits for the pointer
                         // to rest, so crossing items toward a submenu is safe.
                         pending = now.map(|row| (depth, row, Instant::now()));
+                    }
+                } else if let Some(target)=bookmarks.as_ref().and_then(|menu|switch_target(menu.zones,point)) {
+                    if target!=top_page{
+                        let menu=bookmarks.as_mut().unwrap();
+                        if let Some((rect,_))=menu.zones.iter().find(|(_,n)|*n==target){
+                            let next=Anchor::Below(*rect);
+                            if let Some(dest)=menu.pages.get(target){
+                                if replace_bookmark_page(&mut levels[0],&dest.items,next,owner,&gfx){
+                                    bookmark_positions.clear();
+                                    page=target;top_page=target;anchor=next;
+                                    (menu.on_switch)(target);
+                                    present(&mut levels[0],&gfx,colors);
+                                }
+                            }
+                        }
                     }
                 } else {
                     // Outside every menu: only the open submenu path stays lit.
@@ -602,8 +710,12 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
                 }
             }
             WM_LBUTTONUP | WM_RBUTTONUP => match hit(&levels, point) {
-                Some((depth, Some(row))) if armed && matches!(levels[depth].items[row], FlyoutItem::Command { .. }) =>
-                    activate(&mut levels, depth, row, &gfx, colors, owner, false),
+                Some((depth,Some(row))) if armed && matches!(levels[depth].items[row],FlyoutItem::Command{..})=>{
+                    if msg.message==WM_RBUTTONUP && bookmarks.is_some(){
+                        let edit=bookmarks.as_ref().and_then(|m|m.pages.get(page)).and_then(|p|p.edit.get(row)).copied().flatten();
+                        if let Some(id)=edit{Step::Choose(id)}else{Step::Dismiss}
+                    }else{activate(&mut levels,depth,row,&gfx,colors,owner,false)}
+                }
                 Some((depth, _)) => { if levels[depth].pressed { levels[depth].pressed = false; present(&mut levels[depth], &gfx, colors); } Step::Continue }
                 None => Step::Continue,
             },
@@ -627,7 +739,15 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 pending = None;
                 let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
-                if NAVIGATION_KEYS.contains(&vk) { key(&mut levels, vk, &gfx, colors, owner) }
+                let parent=bookmarks.as_ref().and_then(|m|m.pages.get(page)).and_then(|p|p.back);
+                if let Some(back)=parent.filter(|_|vk==VK_LEFT||vk.0==8){Step::Choose(back)}
+                else if vk==VK_RIGHT && bookmarks.is_some(){
+                    match levels[0].highlight.and_then(|row|levels[0].items.get(row)){
+                        Some(FlyoutItem::Command{id,glyph:Some(Glyph::Bookmark(_)),..})=>Step::Choose(*id),
+                        _=>Step::Continue
+                    }
+                }
+                else if NAVIGATION_KEYS.contains(&vk) { key(&mut levels, vk, &gfx, colors, owner) }
                 else {
                     // Only character keys are translated (for mnemonics), so
                     // Enter/Esc/Space never leave a WM_CHAR for the owner.
@@ -644,6 +764,17 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
                 if !unsafe { IsWindow(Some(owner)) }.as_bool() || unsafe { GetForegroundWindow() } != foreground {
                     Step::Dismiss
                 } else {
+                    if let Some(menu)=bookmarks.as_ref() {
+                        if menu.pages.poll(page) {
+                            if let Some(updated)=menu.pages.get(page) {
+                                if replace_bookmark_page(&mut levels[0],&updated.items,anchor,owner,&gfx) {
+                                    // Never activate a newly populated row with an old button release.
+                                    armed=false;
+                                    present(&mut levels[0],&gfx,colors);
+                                }
+                            }
+                        }
+                    }
                     if let Some((depth, row, since)) = pending {
                         if since.elapsed() >= HOVER_DELAY {
                             pending = None;
@@ -665,7 +796,25 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
         };
         match step {
             Step::Continue => {}
-            Step::Choose(id) => { chosen = Some(id); break; }
+            Step::Choose(id) => {
+                if let Some(dest)=bookmarks.as_ref().and_then(|menu|menu.pages.get(id)){
+                    let previous=(levels[0].scroll,levels[0].highlight);
+                    if replace_bookmark_page(&mut levels[0],&dest.items,anchor,owner,&gfx){
+                        bookmark_positions.insert(page,previous);
+                        page=id;
+                        if let Some((scroll,highlight))=bookmark_positions.remove(&page){
+                            levels[0].scroll=scroll.min(levels[0].max_scroll());
+                            levels[0].highlight=highlight;
+                        }else if msg.message==WM_KEYDOWN{
+                            let after_back=dest.back.map(|_|0);
+                            levels[0].highlight=geometry::next_selectable(&levels[0].selectable(),after_back,1);
+                        }
+                        present(&mut levels[0],&gfx,colors);
+                    }
+                    continue;
+                }
+                chosen=Some(id);break;
+            }
             Step::Dismiss => break,
         }
     }
@@ -683,6 +832,9 @@ fn run(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool, reopen: &[
     chosen.map(|id| (id, path))
 }
 
+#[cfg(test)]
+#[path="bookmark_flyout_tests.rs"]
+mod bookmark_tests;
 #[cfg(test)]
 mod resource_tests {
     use super::*;
@@ -703,7 +855,7 @@ mod resource_tests {
         let owner=Owner(unsafe{CreateWindowExW(WS_EX_NOACTIVATE,windows::core::w!("STATIC"),windows::core::w!("Menu resource fixture"),
             WS_POPUP,-30000,-30000,10,10,None,None,None,None).expect("hidden owner")});
         prepare();let gfx=graphics().expect("graphics");let colors=palette(false);
-        let items=vec![FlyoutItem::Command{id:0,label:"Open\tEnter".into(),enabled:true,checked:false,glyph:Some(Glyph{code:"\u{E8B7}",accent:true})},
+        let items=vec![FlyoutItem::Command{id:0,label:"Open\tEnter".into(),enabled:true,checked:false,glyph:Some(Glyph::Fluent{code:"\u{E8B7}",accent:true})},
             FlyoutItem::Separator,FlyoutItem::Command{id:1,label:"Selected".into(),enabled:true,checked:true,glyph:None},
             FlyoutItem::Submenu{label:"More".into(),enabled:true,glyph:None,items:vec![FlyoutItem::Command{id:2,label:"Properties".into(),enabled:true,checked:false,glyph:None}]}];
         let round=||{

@@ -60,7 +60,7 @@ pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> 
         SendMessageW(edit, EM_GETSEL, Some(WPARAM(&mut first as *mut _ as usize)),
             Some(LPARAM(&mut last as *mut _ as isize)));
     }
-    if first >= last { return false; }
+    // A collapsed caret still needs opaque compositing on a DWM frame.
     let mut bounds = RECT::default();
     if unsafe { GetClientRect(edit, &mut bounds) }.is_err() || bounds.right <= 0 || bounds.bottom <= 0
         || bounds.right > 32768 || bounds.bottom > 512 { return false; }
@@ -71,7 +71,7 @@ pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> 
         DefSubclassProc(edit, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize));
     }
     let length = unsafe { GetWindowTextLengthW(edit) };
-    if (1..=32767).contains(&length) && last <= length as u32 {
+    if first < last && (1..=32767).contains(&length) && last <= length as u32 {
         let mut text = vec![0u16; length as usize + 1];
         let copied = unsafe { GetWindowTextW(edit, &mut text) };
         let pos = |i: u32| unsafe { SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(i as usize)), None) }.0;

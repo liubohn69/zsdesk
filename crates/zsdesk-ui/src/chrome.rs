@@ -289,6 +289,8 @@ pub enum Hit {
     Search,
     SearchPanel(SearchPanelHit),
     Command(CommandId),
+    QuickSort(usize),
+    PinnedFolder(usize),
     Bookmark(usize),
     BookmarkOverflow,
     BookmarksBar,

@@ -42,6 +42,8 @@ struct Rules {
     depth: u8,
     recent_days: u16,
     user_caches: bool,
+    #[serde(skip)]
+    extended_apps:bool,
     custom: Vec<Custom>,
     keep_versions: usize,
     protect: Vec<PathBuf>,
@@ -56,6 +58,7 @@ impl Default for Rules {
             depth: 3,
             recent_days: 14,
             user_caches: true,
+            extended_apps:false,
             custom: vec![],
             keep_versions: 3,
             protect: vec![],
@@ -765,6 +768,11 @@ fn measure(c: &Candidate, rules: &Rules, stop: &AtomicBool, budget: &mut usize) 
         sample: sample?,
     })
 }
+pub(super) fn extended_apps(profile:&Path)->bool{
+    let path=profile.with_file_name("cleanup-extended-apps.json");
+    fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()&&regular(&m)&&m.len()==4)
+        &&fs::read(path).is_ok_and(|v|v==b"true")
+}
 pub(super) fn scan(
     profile: &Path,
     current: Option<&Path>,
@@ -772,7 +780,8 @@ pub(super) fn scan(
     stop: &AtomicBool,
     mut emit: impl FnMut(Event) -> bool,
 ) -> Result<()> {
-    let rules = Rules::read(profile)?;
+    let mut rules=Rules::read(profile)?;
+    rules.extended_apps=extended_apps(profile);
     match mode {
         Mode::Drive => drive::run(current.context("drive")?, &rules, stop, &mut emit),
         Mode::Example => drive::example(current.context("demo")?, &rules, stop, &mut emit),

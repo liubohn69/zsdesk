@@ -290,7 +290,7 @@ fn at(h: HWND, lp: LPARAM) -> isize {
     send(h, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize)
 }
 impl Control {
-    fn paint(&self, h: HWND, id: usize, dc: HDC, r: RECT) {
+    fn paint(&self, h: HWND, id: usize, dc: HDC, r: RECT, dirty: RECT) {
         if r.right <= 0 || r.bottom <= 0 || dc.is_invalid() {
             return;
         }
@@ -376,13 +376,19 @@ impl Control {
             }
             let kind = labels.first().map(|v| v.1.as_str()).unwrap_or("");
             let drives = board && kind == "本地磁盘";
-            let first = send(table, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            let mut first = send(table, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
             let len = send(table, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
-            let end = if id == HEADER {
+            let mut end = if id == HEADER {
                 first
             } else {
                 len.min(first + (send(table, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize) + 3)
             };
+            // Build text and icons only for rows intersecting the update band.
+            // ListView scrolls the existing pixels and invalidates exposed rows.
+            if id==TABLE {
+                while first<end && geometry(table,first).is_some_and(|b|b.bottom<=dirty.top){first+=1;}
+                while end>first && geometry(table,end-1).is_some_and(|b|b.top>=dirty.bottom){end-=1;}
+            }
             let mut rows = Vec::new();
             for row in first..end {
                 rows.push(ZsTableRow::new(
@@ -680,13 +686,19 @@ unsafe extern "system" fn control_proc(
         return unsafe { DefSubclassProc(h, msg, wp, lp) };
     }
     let v = unsafe { &*(data as *const Control) };
-    if !zsdesk_windows::theme::high_contrast() {
+    if !v.visual.contrast.get() {
         if id == TABLE {
             if matches!(msg, WM_MOUSEMOVE | WM_MOUSELEAVE) {
                 let row = if msg == WM_MOUSELEAVE { -1 } else { at(h, lp) };
-                if v.hover.replace(row) != row {
+                let previous=v.hover.replace(row);
+                if previous != row {
                     unsafe {
-                        let _ = InvalidateRect(Some(h), None, false);
+                        for index in [previous,row].into_iter().filter(|i|*i>=0){
+                            if let Some(mut bounds)=geometry(h,index as usize){
+                                bounds.left=0;
+                                let _=InvalidateRect(Some(h),Some(&bounds),false);
+                            }
+                        }
                         if row >= 0 {
                             let mut track = TRACKMOUSEEVENT {
                                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -722,13 +734,15 @@ unsafe extern "system" fn control_proc(
             if msg == WM_LBUTTONUP && v.checking.replace(false) {
                 return LRESULT(0);
             }
-            if msg == WM_KILLFOCUS
-                || msg == WM_SETFOCUS
-                || msg == WM_MOUSEWHEEL
-                || msg == WM_VSCROLL
-                || msg == WM_HSCROLL
-            {
-                let _ = unsafe { InvalidateRect(Some(h), None, false) };
+            if matches!(msg,WM_MOUSEWHEEL|WM_VSCROLL|WM_HSCROLL) {
+                let old=v.hover.replace(-1);
+                if old>=0 {
+                    if let Some(bounds)=geometry(h,old as usize){
+                        let _=unsafe{InvalidateRect(Some(h),Some(&bounds),false)};
+                    }
+                }
+            } else if matches!(msg,WM_KILLFOCUS|WM_SETFOCUS) {
+                let _=unsafe{InvalidateRect(Some(h),None,false)};
             }
         }
         if msg == WM_ERASEBKGND {
@@ -746,17 +760,17 @@ unsafe extern "system" fn control_proc(
                 };
                 if msg == WM_PAINT {
                     let band = windows_sys::Win32::Foundation::RECT {
-                        left: 0,
-                        top: 0,
-                        right: rect.right,
-                        bottom: rect.bottom,
+                        left: ps.rcPaint.left,
+                        top: ps.rcPaint.top,
+                        right: ps.rcPaint.right,
+                        bottom: ps.rcPaint.bottom,
                     };
                     let buffer = zsui::WindowsBufferedPaint::begin(dc.0, &band);
-                    v.paint(h, id, buffer.as_ref().map_or(dc, |b| HDC(b.hdc())), rect);
+                    v.paint(h, id, buffer.as_ref().map_or(dc, |b| HDC(b.hdc())), rect, ps.rcPaint);
                     drop(buffer);
                     let _ = EndPaint(h, &ps);
                 } else {
-                    v.paint(h, id, dc, rect);
+                    v.paint(h, id, dc, rect, rect);
                 }
             }
             return LRESULT(0);

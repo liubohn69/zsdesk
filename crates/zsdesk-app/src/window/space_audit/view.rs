@@ -13,6 +13,7 @@ use zsdesk_windows::theme;
 
 pub(super) struct Appearance {
     pub palette: Cell<Palette>,
+    pub contrast: Cell<bool>,
     pub buttons: Rc<DialogButtons>,
     pub clock: Instant,
     percent: Cell<u16>,
@@ -41,6 +42,7 @@ impl Appearance {
             buttons: Default::default(),
             clock: Instant::now(),
             palette: Cell::new(resolve(scheme, owner.is_invalid())),
+            contrast: Cell::new(theme::high_contrast()),
             percent: Cell::new(ui.interface_text_percent),
             last: Cell::new(Instant::now()),
             stamp: Cell::new(modified(profile)),
@@ -155,6 +157,7 @@ impl State {
         }
     }
     pub(super) fn refresh_style(&mut self, force: bool) {
+        self.visual.contrast.set(theme::high_contrast());
         let stamp = modified(&self.profile);
         let mut resized = false;
         if stamp != self.visual.stamp.get() {

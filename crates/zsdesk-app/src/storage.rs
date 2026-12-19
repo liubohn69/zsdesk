@@ -194,12 +194,17 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
     let saved=if path.try_exists()?{Some(load(path)?)}else{None};let mut next=session.clone();
     if let Some(saved)=&saved {next.ui.folder_layouts.clone_from(&saved.ui.folder_layouts);next.ui.explorer_tray=saved.ui.explorer_tray;next.ui.language=saved.ui.language;
         next.ui.startup_location=saved.ui.startup_location.clone();next.ui.new_tab_location=saved.ui.new_tab_location.clone();next.ui.context_menu=saved.ui.context_menu.clone();next.ui.forward_unhandled_windows=saved.ui.forward_unhandled_windows;next.ui.forward_while_running=saved.ui.forward_while_running;next.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;next.ui.tab_style=saved.ui.tab_style;
-        next.ui.bookmark_display=saved.ui.bookmark_display;next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
+        next.ui.navigation_divider=saved.ui.navigation_divider;next.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;next.ui.interface_text_percent=saved.ui.interface_text_percent;
         next.ui.right_click_close_tab=saved.ui.right_click_close_tab;
         next.ui.set_tab_sources(saved.ui.tab_sources());
         next.ui.reuse_folder_tabs=saved.ui.reuse_folder_tabs;
         next.ui.limit_folder_tabs=saved.ui.limit_folder_tabs;
         next.ui.auto_name_width=saved.ui.auto_name_width;
+        next.ui.quick_sort_bar=saved.ui.quick_sort_bar;
+        next.ui.media_resolution=saved.ui.media_resolution;
+        next.ui.folder_pin_bar=saved.ui.folder_pin_bar;
+        next.ui.folder_color_marks=saved.ui.folder_color_marks;
+        next.ui.pinned_folders.clone_from(&saved.ui.pinned_folders);
         next.ui.fast_move=saved.ui.fast_move;
         next.ui.fast_delete=saved.ui.fast_delete;
         next.ui.navigation_spacing=saved.ui.navigation_spacing;
@@ -262,6 +267,7 @@ fn merge_bookmarks(baseline:&[Bookmark],local:&[Bookmark],saved:&[Bookmark],mut 
                 if item.parent_id!=old.parent_id{current.parent_id=item.parent_id;}
                 if item.is_folder!=old.is_folder{current.is_folder=item.is_folder;}
                 if item.collapsed!=old.collapsed{current.collapsed=item.collapsed;}
+                if item.category_color!=old.category_color{current.category_color=item.category_color;}
             }
         }else{if let Some(id)=remap.get(&item.id){item.id=*id;}result.push(item);}
     }
@@ -376,13 +382,39 @@ mod tests {
         let bytes=fs::read(&path)?;assert_eq!(bytes.len(),32768);assert!(bytes.iter().all(|b|*b==bytes[0]));
         assert_eq!(fs::read_dir(&dir)?.count(),1);fs::remove_file(path)?;fs::remove_dir(dir)?;Ok(())
     }
-    #[test]fn bookmark_display_divider_and_text_scale_survive_stale_saves()->Result<()>{
-        use zsdesk_core::model::explorer::{BookmarkDisplay,NavigationDivider};
+    #[test]
+    fn category_color_merges_with_a_rename_in_another_window(){
+        use zsdesk_core::model::explorer::BookmarkColor;
+        let base=[Bookmark::folder(7,"项目".into(),None)];
+        let mut renamed=base.clone();renamed[0].display_name="材质".into();
+        let mut colored=base.clone();colored[0].category_color=BookmarkColor::Blue;
+        for (local,saved) in [(&colored,&renamed),(&renamed,&colored)]{
+            let (merged,_)=merge_bookmarks(&base,local,saved,8);
+            assert_eq!(merged[0].category_color,BookmarkColor::Blue);
+            assert_eq!(merged[0].display_name,"材质");
+        }
+    }
+    #[test]
+    fn legacy_bookmark_style_no_longer_overrides_the_bar()->Result<()>{
+        let mut json=serde_json::to_value(default_session())?;
+        for style in ["expanded","categories","dropdown"]{
+            json["ui"]["bookmark_display"]=style.into();
+            json["ui"]["bookmark_hover_switch"]=false.into();
+            json["ui"]["browser_bookmarks"]=false.into();
+            let session:ExplorerSession=serde_json::from_value(json.clone())?;
+            let ui=serde_json::to_value(&session.ui)?;
+            assert!(ui.get("bookmark_display").is_none() && ui.get("browser_bookmarks").is_none() && ui.get("bookmark_hover_switch").is_none());
+            assert!(session.ui.show_bookmarks);
+        }
+        Ok(())
+    }
+    #[test]fn divider_and_text_scale_survive_stale_saves()->Result<()>{
+        use zsdesk_core::model::explorer::NavigationDivider;
         let dir=std::env::temp_dir().join(format!("zsdesk-shared-layout-{}-{}",std::process::id(),SAVE_SERIAL.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir_all(&dir)?;let path=dir.join("session.json");let old=default_session();save(&path,&old)?;
-        update_shared_ui(&path,|ui|{ui.bookmark_display=BookmarkDisplay::Dropdown;ui.navigation_divider=NavigationDivider::Always;ui.interface_text_percent=150;})?;
+        update_shared_ui(&path,|ui|{ui.navigation_divider=NavigationDivider::Always;ui.interface_text_percent=150;})?;
         for secondary in [false,true]{save_window_with_shared_preferences(&path,&old,secondary,&old.ui.search_preferences(),&old.bookmarks)?;}
-        let ui=load(&path)?.ui;assert_eq!((ui.bookmark_display,ui.navigation_divider,ui.interface_dpi(144)),(BookmarkDisplay::Dropdown,NavigationDivider::Always,216));
+        let ui=load(&path)?.ui;assert_eq!((ui.navigation_divider,ui.interface_dpi(144)),(NavigationDivider::Always,216));
         fs::remove_file(path)?;fs::remove_dir(dir)?;Ok(())
     }
     #[test]fn remembered_folder_layouts_survive_stale_saves_and_restart()->Result<()> {

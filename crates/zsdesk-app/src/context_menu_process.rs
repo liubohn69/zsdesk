@@ -23,7 +23,7 @@ const WORKER_MEMORY_LIMIT:usize=512*1024*1024;
 static SERIAL:AtomicU64=AtomicU64::new(1);
 static RETIRING:Mutex<Vec<RetiredChild>>=Mutex::new(Vec::new());
 const IDLE_TIMEOUT:Duration=Duration::from_secs(12);
-const PREPARED_IDLE:Duration=Duration::from_secs(6);
+const PREPARED_IDLE:Duration=Duration::from_secs(11);
 const MAX_SESSION_REQUESTS:u32=32;
 const MAX_IDLE_WORKERS:usize=1;
 static IDLE:Mutex<Vec<IdleWorker>>=Mutex::new(Vec::new());
@@ -1220,7 +1220,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             else if let Some(host)=&background_view{menu.track_selected_in_view_before(window,point,&request.pidls,&host.browser,
                 MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?}
             else{menu.track_selected_before(window,point,&request.pidls,usize::from(reveal),MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?};
-        if matches!(outcome,MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
+        if matches!(outcome,MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
         if reveal && outcome == MenuOutcome::Application(zsdesk_windows::shell::menu::APP_FIRST) {
             state.allow(true)?;
             return Ok(MenuOutcome::RevealResult);
@@ -1279,7 +1279,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             Err(_)=>break false,
         }
     };
-    let host_action=matches!(state.status.outcome,Some(MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
+    let host_action=matches!(state.status.outcome,Some(MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
         MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
     if state.status.before_invoke&&!host_action{
         // Property sheets and similar command UI appear asynchronously; let

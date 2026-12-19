@@ -59,6 +59,8 @@ pub(crate) mod local_keys;
 pub(crate) fn active_folder(profile:&std::path::Path)->Option<PathBuf>{listary::most_recent_folder(profile)}
 mod folder_filter;
 mod file_colors;
+mod organizer;
+mod media_sort;
 const ACTION_PICKER_TREE:usize=0x7039;
 const TIMER_QUICK_ACCESS: usize = 0x5a7a;
 const ACTION_FOLDER_FILTER:usize=0x7038;
@@ -126,6 +128,7 @@ const TIMER_PLACEMENT:usize=9;
 const TIMER_NAV_SAVE:usize=0x5b35;
 const TIMER_NAV_TREE:usize=0x5b36;
 const TIMER_NAME_FIT:usize=0x5b39;
+const TIMER_SHELL_HEADER:usize=0x5b56;
 const TIMER_FOLDER_SIZES:usize=10;
 const WM_FAST_SEARCH:u32=WM_APP+43;
 const WM_DIAGNOSTIC:u32=WM_APP+44;
@@ -599,6 +602,8 @@ struct WindowState {
     preview_resize: Option<(i32,i32)>,
     folder_filter: Option<folder_filter::Filter>,
     selected_color: Option<u8>,
+    organizer:organizer::Organizer,
+    media:media_sort::MediaSort,
     side_tab_resize:Option<(i32,i32)>,
     side_tab_scroll_drag:Option<(i32,usize)>,
     side_tab_first:Option<usize>,
@@ -663,7 +668,7 @@ impl WindowState {
             tooltip: HWND::default(), tooltip_text: vec![0], font: HFONT::default(), gfx: None, surface: None,
             palette: Palette::light(), dark: false, mica: false, solid_caption: false, active: true, layout: ChromeLayout::default(),
             crumbs: Vec::new(), crumb_slots: Vec::new(), crumbs_for: None, address_editing: false, open_chevron: None,
-            hover: Hit::None, hover_crumb: None, address_press: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,
+            hover: Hit::None, hover_crumb: None, address_press: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,organizer:Default::default(),media:Default::default(),
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
             icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), bookmark_measurements:HashMap::new(), bookmark_job:None, custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
@@ -788,6 +793,7 @@ impl WindowState {
             x >= r.x-self.s(8) && x < r.x && y >= r.y && y < r.bottom()) {
             return Hit::PreviewSplitter;
         }
+        if let Some(hit)=self.organizer.hit(x,y){return hit;}
         let hit = self.layout.hit_with_top_edge(x,y,screen_edge_window(self.hwnd));
         if let Hit::Tab(index) = hit {
             if matches!(self.hover, Hit::Tab(i) | Hit::TabClose(i) if i == index)
@@ -826,7 +832,7 @@ impl WindowState {
             tab_count: self.session.tabs.len(), active_tab: self.session.active_tab,
             show_tab_list:self.session.ui.tab_count_button_visible(),
             show_tree: self.session.ui.show_tree && self.tree.is_some() && (!self.session.ui.show_preview || width>=self.s(if self.session.ui.tab_placement==zsdesk_core::model::explorer::TabPlacement::Top{900}else{1110})), tree_width: self.s(self.session.ui.tree_width),
-            show_bookmarks: self.session.ui.show_bookmarks,bookmarks_on_right:self.session.ui.bookmarks_on_right,bookmark_dropdown:self.session.ui.bookmark_display==zsdesk_core::model::explorer::BookmarkDisplay::Dropdown,bookmarks_width:self.s(self.session.ui.bookmarks_width),
+            show_bookmarks: self.session.ui.show_bookmarks,bookmarks_on_right:self.session.ui.bookmarks_on_right,bookmark_dropdown:false,bookmarks_width:self.s(self.session.ui.bookmarks_width),
             status_bar: true, bookmark_widths: &self.bookmark_widths, custom_command_widths: &self.custom_command_widths,
         };
         let mut layout=ChromeLayout::new(&input);
@@ -846,6 +852,7 @@ impl WindowState {
             self.preview_rect=Some(LayoutRect::new(area.x+area.width-width,area.y,width,area.height));
         }
         self.layout_dual_pane();
+        self.layout_organizer();
         self.layout_crumbs();
         self.drop_zones.set(DropZones { bookmarks: if self.layout.bookmarks_row.is_empty(){self.layout.bookmark_overflow}else{self.layout.bookmarks_row}, strip: self.layout.strip,tabs:self.layout.tab_panel,
             identity:if self.background_pane{self.drop_zones.get().identity}else{self.identity_for_source(self.browser_source)} });
@@ -976,6 +983,7 @@ impl WindowState {
         unsafe{SendMessageW(self.hwnd,WM_CANCELMODE,None,None);}
         let previous=self.dark;self.apply_theme();self.theme_children();
         if previous!=self.dark{self.rebuild_color_scheme_views();}
+        if self.session.ui.folder_color_marks {self.sync_organizer();}
         self.relayout();self.position_children();self.invalidate();
     }
 
@@ -1135,6 +1143,7 @@ impl WindowState {
         #[cfg(test)]println!("window teardown: registry");
         if let Some(mut registry)=self.shell_registry.take(){registry.stop();}
         pane_input::discard(self.hwnd);
+        self.media.cancel();
         diagnostics::record("window","close",None);diagnostics::close(self.hwnd);
         navigation_menu::cancel(self.hwnd);
         context_menu::destroy(self.hwnd);
@@ -1433,27 +1442,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let settings=unsafe{*(data.lpData as*const u8)};if settings>1{return LRESULT(0);}
                 post(hwnd,WM_ACTION,if settings==1{ACTION_SEARCH_SETTINGS}else{Command::FocusSearch.id()as usize},0);return LRESULT(1);
             }
-            if matches!(data.dwData,crate::reveal::VERIFY_THIS_PC|crate::reveal::VERIFY_RECYCLE_BIN)&&data.cbData==0{
-                let pointer=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*const Slot;
-                let accepted=!pointer.is_null()&&unsafe{&*pointer}.try_borrow().ok().is_some_and(|slot|slot.as_ref().is_some_and(|state|state.can_confirm_forwarded_open()&&match (data.dwData,state.current_location()) {
-                    (crate::reveal::VERIFY_THIS_PC,ShellLocation::ThisPc)=>true,
-                    (crate::reveal::VERIFY_RECYCLE_BIN,ShellLocation::Shell{parsing_name,..})=>zsdesk_windows::shell::is_recycle_bin_name(parsing_name),
-                    _=>false,
-                }));
-                return LRESULT(accepted as isize);
-            }
-            if data.dwData==crate::reveal::VERIFY_TAG {
-                if data.lpData.is_null()||data.cbData>1024*1024{return LRESULT(0);}
-                let bytes=unsafe{std::slice::from_raw_parts(data.lpData as*const u8,data.cbData as usize)};
-                let Some((folder,names))=crate::reveal::decode(bytes)else{return LRESULT(0);};
+            if matches!(data.dwData,crate::reveal::VERIFY_THIS_PC|crate::reveal::VERIFY_RECYCLE_BIN|crate::reveal::VERIFY_TAG) {
+                let bytes=if data.dwData==crate::reveal::VERIFY_TAG {
+                    if data.lpData.is_null()||data.cbData>1024*1024{return LRESULT(0);}
+                    unsafe{std::slice::from_raw_parts(data.lpData as*const u8,data.cbData as usize)}
+                }else if data.cbData==0 {&[][..]}else{return LRESULT(0);};
                 let pointer=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*const Slot;
                 if pointer.is_null(){return LRESULT(0);}
-                let accepted=unsafe{&*pointer}.try_borrow().ok().is_some_and(|slot|slot.as_ref().is_some_and(|state|{
-                    if !state.can_confirm_forwarded_open()||!state.current_location().as_path().is_some_and(|path|crate::explorer_forwarder::same_path(path,&folder)){return false;}
-                    if names.is_empty(){return true;}
-                    let selected=state.browser.as_ref().map(|browser|browser.selection_paths_limit(names.len() as u32+1)).unwrap_or_default();
-                    selected.len()==names.len()&&names.iter().all(|name|selected.iter().any(|path|crate::explorer_forwarder::same_path(std::path::Path::new(path),&folder.join(name))))
-                }));
+                let accepted=unsafe{&*pointer}.try_borrow().ok().is_some_and(|slot|
+                    slot.as_ref().is_some_and(|state|state.confirms_forwarded_open(data.dwData,bytes)));
                 return LRESULT(accepted as isize);
             }
             if data.dwData == crate::instance::ACTIVATE_MAGIC && data.cbData == 0 {
@@ -1700,6 +1697,10 @@ impl WindowState {
                         close_prompt::Action::Window
                     };
                     if self.picker_close_pending() || !self.allow_close(action) { return Some(LRESULT(0)); }
+                    if self.picker.is_none() && !crate::runtime::exiting() && !matches!(action,close_prompt::Action::Transfer) {
+                        crate::explorer_forwarder::receiver_close::accepted(self.hwnd,|tag,body|
+                            self.confirms_forwarded_open(tag,body));
+                    }
                 }
                 unsafe { self.destroy(); }
                 return None;
@@ -1767,10 +1768,20 @@ impl WindowState {
                         self.rebuild_navigation_tree();
                     }
                 }
+                if wp.0==media_sort::TIMER{self.poll_media();}
                 if wp.0==rename_follow::TIMER{self.poll_rename_follow();}
                 if wp.0==TIMER_NAV_SAVE {
                     let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_SAVE)};
                     if !self.destroyed { self.save(); }
+                }
+                if wp.0==TIMER_SHELL_HEADER {
+                    let _=unsafe{KillTimer(Some(self.hwnd),TIMER_SHELL_HEADER)};
+                    if self.pending.is_none() && self.queued.is_none(){
+                        if let Some(browser)=&self.browser{let _=browser.settle_column_header();}
+                    }
+                    if self.session.ui.dual_pane && self.other_pane.ready_for_columns(){
+                        if let Some(browser)=&self.other_pane.browser{let _=browser.settle_column_header();}
+                    }
                 }
                 if wp.0==TIMER_NAME_FIT {
                     let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAME_FIT)};
@@ -1800,7 +1811,7 @@ impl WindowState {
                     self.release_idle_graphics();
                     zsdesk_windows::gfx::reclaim_unused_heap_pages();
                 }
-                if wp.0 == TIMER_STATUS { self.update_shell_registry();self.refresh_status();self.poll_empty_bins();self.poll_search_settings();self.poll_pane_searches();self.poll_folder_sizes(); }
+                if wp.0 == TIMER_STATUS { self.refresh_sort_buttons();self.update_shell_registry();self.refresh_status();self.poll_empty_bins();self.poll_search_settings();self.poll_pane_searches();self.poll_folder_sizes(); }
                 if wp.0 == TIMER_FOLDER_SIZES{self.poll_folder_sizes_inner();}
                 if wp.0 == TIMER_SEARCH { let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SEARCH) }; unsafe { self.live_search(); } }
                 if wp.0 == TIMER_FAST_SEARCH { let _=unsafe{KillTimer(Some(self.hwnd),TIMER_FAST_SEARCH)};self.poll_pane_searches(); }
@@ -1927,6 +1938,13 @@ impl WindowState {
                 self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
                 self.session.ui.double_click_blank_up=saved.ui.double_click_blank_up;
                 self.session.ui.local_shortcuts=saved.ui.local_shortcuts.clone();
+                if self.session.bookmarks==self.bookmarks_saved && self.session.bookmarks!=saved.bookmarks
+                    && self.rename_id.is_none() && self.bookmark_drag.is_none() && self.picker.is_none(){
+                    self.session.bookmarks.clone_from(&saved.bookmarks);
+                    self.bookmarks_saved.clone_from(&saved.bookmarks);
+                    self.session.next_id=self.session.next_id.max(saved.next_id);
+                    unsafe{self.rebuild_bookmarks();}
+                }
                 self.invalidate_rect(self.layout.bookmarks_row);
                 self.sync_tree_input(&saved.ui);
                 if self.session.ui.navigation_show_libraries != saved.ui.navigation_show_libraries {
@@ -1936,8 +1954,9 @@ impl WindowState {
                 self.session.ui.right_click_close_tab = saved.ui.right_click_close_tab;
                 self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
                 self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
-                if self.session.ui.bookmark_display!=saved.ui.bookmark_display||self.session.ui.navigation_divider!=saved.ui.navigation_divider||self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{
-                    unsafe{self.commit_bookmark_rename();}self.session.ui.bookmark_display=saved.ui.bookmark_display;self.session.ui.navigation_divider=saved.ui.navigation_divider;
+                if self.session.ui.navigation_divider!=saved.ui.navigation_divider||self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{
+                    unsafe{self.commit_bookmark_rename();}
+                    self.session.ui.navigation_divider=saved.ui.navigation_divider;
                     if self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{self.set_text_percent(saved.ui.interface_text_percent);}
                     self.measure_bookmarks();unsafe{self.resize();}self.invalidate();
                 }

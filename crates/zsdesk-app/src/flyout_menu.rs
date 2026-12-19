@@ -37,6 +37,14 @@ pub fn show_persistent(owner: HWND, spec: &MenuSpec, anchor: Anchor, dark: bool,
     chosen.and_then(|index| ids.borrow().get(index).cloned())
 }
 
+fn menu_glyph(id: &str) -> Option<Glyph> {
+    use zsdesk_core::model::explorer::BookmarkColor;
+    if let Some(color)=id.strip_prefix("bookmark-category-").or_else(||id.strip_prefix("bookmark-color-")) {
+        return BookmarkColor::from_key(color).map(Glyph::Bookmark);
+    }
+    command_glyph(id).map(|(code, accent)| Glyph::Fluent { code, accent })
+}
+
 fn convert(items: &[MenuItemSpec], ids: &mut Vec<String>) -> Vec<FlyoutItem> {
     let mut result = Vec::with_capacity(items.len());
     for item in items {
@@ -44,12 +52,12 @@ fn convert(items: &[MenuItemSpec], ids: &mut Vec<String>) -> Vec<FlyoutItem> {
             MenuItemSpec::Command { label, command: UiCommand::Custom { id, .. }, checked, enabled, .. } => {
                 ids.push(id.clone());
                 result.push(FlyoutItem::Command { id: ids.len() - 1, label: label.clone(), enabled: *enabled, checked: *checked,
-                    glyph: command_glyph(id).map(|(code, accent)| Glyph { code, accent }) });
+                    glyph: menu_glyph(id) });
             }
             MenuItemSpec::Submenu { id, label, menu, enabled } => {
                 let children = convert(&menu.items, ids);
                 if children.iter().any(|child| !matches!(child, FlyoutItem::Separator)) {
-                    let glyph = id.as_deref().and_then(command_glyph).map(|(code, accent)| Glyph { code, accent });
+                    let glyph = id.as_deref().and_then(menu_glyph);
                     result.push(FlyoutItem::Submenu { label: label.clone(), enabled: *enabled, glyph, items: children });
                 }
             }
@@ -119,10 +127,11 @@ mod tests {
     #[test]
     fn category_glyph_keeps_the_original_command_ids() {
         let mut ids = Vec::new();
-        let items = convert(&[submenu("Documents", vec![entry("A", "link-7", true, false)]).id("bookmark-category")], &mut ids);
+        let items = convert(&[submenu("Documents", vec![entry("A", "link-7", true, false)]).id("bookmark-category-blue")], &mut ids);
         assert_eq!(ids, ["link-7"]);
-        assert!(matches!(&items[0], FlyoutItem::Submenu { glyph: Some(Glyph { code, .. }), .. }
-            if *code == zsdesk_ui::theme::glyph::FOLDER));
+        assert!(matches!(&items[0], FlyoutItem::Submenu { glyph: Some(Glyph::Bookmark(zsdesk_core::model::explorer::BookmarkColor::Blue)), .. }));
+        assert_eq!(menu_glyph("bookmark-category-blue"), menu_glyph("bookmark-color-blue"));
+        assert!(menu_glyph("bookmark-color-unknown").is_none());
     }
 
     #[test]
@@ -139,7 +148,7 @@ mod tests {
         let items = convert(&spec.items, &mut ids);
         assert_eq!(ids, ["undo", "list"]);
         assert_eq!(items.len(), 3, "leading, doubled and trailing separators and empty submenus are dropped");
-        assert!(matches!(&items[0], FlyoutItem::Command { id: 0, glyph: Some(Glyph { accent: true, .. }), .. }));
+        assert!(matches!(&items[0], FlyoutItem::Command { id: 0, glyph: Some(Glyph::Fluent { accent: true, .. }), .. }));
         assert!(matches!(&items[1], FlyoutItem::Separator));
         assert!(matches!(&items[2], FlyoutItem::Submenu { items, .. } if matches!(items[0], FlyoutItem::Command { id: 1, checked: true, glyph: None, .. })));
     }

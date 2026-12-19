@@ -54,7 +54,7 @@ pub(super) fn toggle_order(profile: &Path) -> anyhow::Result<()> {
 pub(super) fn menu_entry(menu: &mut zsdesk_ui::menus::MenuSpec, enabled: bool) -> bool {
     use zsdesk_ui::menus::{self, MenuItemSpec, UiCommand};
     if let Some(i)=menu.items.iter().position(|slot|matches!(slot,MenuItemSpec::Command{command:UiCommand::Custom{id,..},..} if id=="quick-access-remove")){
-  menu.items.insert(i,menus::entry("显示图钉并自定义快速访问顺序","quick-access-local-order",true,enabled));return true;
+  menu.items.insert(i,menus::entry(zsdesk_core::i18n::text("显示图钉并自定义快速访问顺序"),"quick-access-local-order",true,enabled));return true;
  }
     menu.items.iter_mut().any(|slot| match slot {
         MenuItemSpec::Submenu { menu, .. } => menu_entry(menu, enabled),

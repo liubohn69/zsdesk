@@ -31,12 +31,13 @@ fn capture(hwnd:HWND,path:&Path)->Result<()>{
     unsafe{SendMessageW(hwnd,WM_PRINTCLIENT,Some(WPARAM(surface.dc.0 as usize)),None);}
     let pointer=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*const RefCell<Panel>;let panel=unsafe{&*pointer};
     let children={let p=panel.borrow();let mut controls=vec![p.edit,p.list,p.action,p.close,unsafe{GetDlgItem(Some(hwnd),14)}.unwrap_or_default()];
+        if p.kind==Kind::About{controls.extend(unsafe{GetDlgItem(Some(hwnd),15)}.ok());}
         if p.kind==Kind::Search{controls.extend([16,17].into_iter().chain(FIRST_FILTER..FIRST_FILTER+FILTERS.len() as i32).filter_map(|id|unsafe{GetDlgItem(Some(hwnd),id)}.ok()));}controls};
     for child in children{if child.0.is_null(){continue;}let mut bounds=RECT::default();unsafe{GetWindowRect(child,&mut bounds)?;}
         let mut origin=POINT{x:bounds.left,y:bounds.top};unsafe{ScreenToClient(hwnd,&mut origin)}.ok()?;
-        let saved=unsafe{SaveDC(surface.dc)};unsafe{SetViewportOrgEx(surface.dc,origin.x,origin.y,None);
+        let saved=unsafe{SaveDC(surface.dc)};unsafe{let _=SetViewportOrgEx(surface.dc,origin.x,origin.y,None);
             SendMessageW(child,WM_PRINT,Some(WPARAM(surface.dc.0 as usize)),Some(LPARAM((PRF_CLIENT|PRF_NONCLIENT|PRF_ERASEBKGND|PRF_CHILDREN)as isize)));
-            if saved!=0{RestoreDC(surface.dc,saved);}}
+            if saved!=0{let _=RestoreDC(surface.dc,saved);}}
     }
     let bytes=surface.pixel_bytes()as u32;let mut bmp=Vec::new();bmp.extend(b"BM");bmp.extend((54+bytes).to_le_bytes());bmp.extend([0;4]);bmp.extend(54u32.to_le_bytes());bmp.extend(40u32.to_le_bytes());
     bmp.extend(r.right.to_le_bytes());bmp.extend((-r.bottom).to_le_bytes());bmp.extend(1u16.to_le_bytes());bmp.extend(32u16.to_le_bytes());bmp.extend([0;4]);bmp.extend(bytes.to_le_bytes());bmp.extend([0;16]);
@@ -305,7 +306,9 @@ fn native_utility_panels_search_ime_and_lifecycle()->Result<()>{
     let child=Command::new(std::env::current_exe()?).args(["utility_panel::tests::native_utility_panel_helper_entry","--exact","--ignored","--nocapture","--test-threads=1"])
         .env("ZSDESK_UTILITY_TEST_ROOT",&root).env("ZSDESK_UTILITY_TEST_DESKTOP",&name).env("ZSDESK_UTILITY_TEST_GATE",&gate)
         .env("ZSDESK_UTILITY_TEST_STATION",&station_name)
-        .creation_flags(0x08000000).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
+        // Redirected handles are sufficient. CREATE_NO_WINDOW can create a
+        // conhost child inside the test Job on newer Windows builds.
+        .creation_flags(windows::Win32::System::Threading::DETACHED_PROCESS.0).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
     struct Running(std::process::Child);impl Drop for Running{fn drop(&mut self){if self.0.try_wait().ok().flatten().is_none(){let _=self.0.kill();let _=self.0.wait();}}}let mut helper=Running(child);
     let process=HANDLE(helper.0.as_raw_handle());let pid=helper.0.id();let(mut created,mut exited,mut kernel,mut user)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
     unsafe{GetProcessTimes(process,&mut created,&mut exited,&mut kernel,&mut user)?;AssignProcessToJobObject(job.0,process)?;}

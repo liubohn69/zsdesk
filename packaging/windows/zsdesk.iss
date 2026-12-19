@@ -90,6 +90,9 @@ LZMANumFastBytes=273
 MergeDuplicateFiles=yes
 SolidCompression=yes
 WizardStyle=modern
+; The custom landing and completion pages draw their own artwork.
+WizardImageFile=
+WizardSmallImageFile=
 WizardSizePercent=100,100
 WizardResizable=no
 PrivilegesRequired=lowest

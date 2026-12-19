@@ -209,6 +209,54 @@ fn native_readonly_audit_and_cancel() -> Result<()> {
     assert_eq!(state.borrow().board.page, Page::Done);
     button(BACK);
     assert!(!state.borrow().results);
+    // Scroll actual long results, with the selection both on and offscreen.
+    {
+        let mut s=state.borrow_mut();
+        s.board.page=Page::Off;s.reviewing=true;s.results=true;
+        s.rows=(0..1500).map(|i|{
+            let path=root.join(format!("row-{i:04}.zip"));
+            Item{sample:path.clone(),path,kind:"压缩包".into(),advice:"保留压缩包",bytes:1024,count:1,days:18,
+                review:Some(scan::skipped_detail("缺少原件".into()))}
+        }).collect();
+        s.refresh_results();
+    }
+    let table=state.borrow().table;
+    assert_eq!(unsafe{SendMessageW(table,LVM_GETITEMCOUNT,None,None)}.0,1500);
+    let start=Instant::now();
+    for _ in 0..300 {
+        unsafe{SendMessageW(table,WM_VSCROLL,Some(WPARAM(SB_LINEDOWN.0 as usize)),None);}
+    }
+    let top=unsafe{SendMessageW(table,LVM_GETTOPINDEX,None,None)}.0;
+    println!("300 native scroll messages in {:?} on 1500 rows, top={top}",start.elapsed());
+    assert!(top>0 && state.borrow().visible_index().is_none());
+    assert!(state.borrow().choices().is_empty());
+    render(dialog.0,&root,"scrolled.bmp")?;
+    // ListView reads the scroll bar's internal SIF_TRACKPOS during an actual
+    // drag. A synthetic WM_VSCROLL high word cannot supply it. Drive the same
+    // viewport changes in pixels without moving the user's mouse.
+    let mut bounds=RECT::default();
+    unsafe {
+        assert_ne!(SendMessageW(table,LVM_GETITEMRECT,Some(WPARAM(top as usize)),
+            Some(LPARAM((&mut bounds as *mut RECT) as isize))).0,0);
+    }
+    let height=(bounds.bottom-bounds.top) as isize;
+    assert!(height>0);
+    for pos in [750isize,1190,350,1000,0] {
+        unsafe {
+            let from=SendMessageW(table,LVM_GETTOPINDEX,None,None).0;
+            SendMessageW(table,LVM_SCROLL,None,Some(LPARAM((pos-from)*height)));
+            SendMessageW(table,WM_VSCROLL,Some(WPARAM(SB_ENDSCROLL.0 as usize)),None);
+            SendMessageW(dialog.0,WM_TIMER,Some(WPARAM(TIMER)),None);
+            assert_eq!(SendMessageW(table,LVM_GETTOPINDEX,None,None).0,pos);
+        }
+        let s=state.borrow();
+        assert_eq!(s.visible_index(),(pos==0).then_some(0));
+        assert_eq!(s.last_visible,s.visible_index());
+        assert!(s.choices().is_empty());
+        assert_eq!(unsafe{GetWindowTextLengthW(s.detail)}>0,pos==0);
+    }
+    button(BACK);
+    assert!(state.borrow().job.is_none());
     button(START);
     assert!(state.borrow().job.is_some());
     button(STOP);

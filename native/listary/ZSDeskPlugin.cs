@@ -44,6 +44,7 @@ namespace Listary.FileAppPlugin.ZSDesk
 
     public sealed class ZSDeskTab : IFileTab, IGetFolder
     {
+        [ThreadStatic] private static StringBuilder captionBuffer;
         private readonly IntPtr window;
         private readonly uint process;
         internal ZSDeskTab(IntPtr window, uint process)
@@ -64,7 +65,8 @@ namespace Listary.FileAppPlugin.ZSDesk
             // synchronous message to ZSdesk's UI thread. The foreign-process
             // check above deliberately excludes GetWindowText's same-process path.
             // Avoid a 64 KiB allocation on every Listary poll for ordinary paths.
-            var buffer = new StringBuilder(512);
+            var buffer = captionBuffer ?? (captionBuffer = new StringBuilder(512));
+            buffer.Clear();
             int copied = Native.GetWindowTextW(endpoint, buffer, buffer.Capacity);
             if (copied == buffer.Capacity - 1)
             {
@@ -73,7 +75,7 @@ namespace Listary.FileAppPlugin.ZSDesk
             }
             if (copied <= 0 || copied >= 32768) return Task.FromResult(string.Empty);
             Native.GetWindowThreadProcessId(window, out currentProcess);
-            if (currentProcess != process || Native.Endpoint(window) != endpoint) return Task.FromResult(string.Empty);
+            if (currentProcess != process || !Native.StillBound(window, endpoint, process)) return Task.FromResult(string.Empty);
             string folder = buffer.ToString();
             return Task.FromResult(Native.AbsoluteFolder(folder) ? folder : string.Empty);
         }
@@ -95,6 +97,13 @@ namespace Listary.FileAppPlugin.ZSDesk
         {
             var value = new StringBuilder(128);
             return GetClassNameW(window, value, value.Capacity) == 0 ? string.Empty : value.ToString();
+        }
+        [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr window);
+        internal static bool StillBound(IntPtr parent, IntPtr endpoint, uint expected)
+        {
+            uint pid;
+            return GetWindowThreadProcessId(endpoint, out pid) != 0 && pid == expected
+                && GetParent(endpoint) == parent && ClassName(endpoint) == "ZSDesk.Listary.Folder.v1";
         }
         internal static IntPtr Endpoint(IntPtr parent)
         {

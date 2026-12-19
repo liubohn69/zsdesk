@@ -310,25 +310,6 @@ impl Gfx {
         self.convert(&bitmap.cast().ok()?)
     }
 
-    /// Recolor the stock Shell folder in premultiplied BGRA, preserving its silhouette and folds.
-    pub fn white_folder_icon(&self, icon: HICON) -> Option<IWICBitmapSource> {
-        let source = self.wic_from_icon(icon)?;
-        let (width, height) = Self::wic_size(&source);
-        if width == 0 || height == 0 || width > 256 || height > 256 { return None; }
-        let stride = width * 4;
-        let mut pixels = vec![0u8; (stride * height) as usize];
-        unsafe { source.CopyPixels(std::ptr::null(), stride, &mut pixels) }.ok()?;
-        for pixel in pixels.chunks_exact_mut(4) {
-            let [b,g,r,a] = [pixel[0],pixel[1],pixel[2],pixel[3]];
-            let luminance = (54*u32::from(r) + 183*u32::from(g) + 19*u32::from(b)) / 256;
-            let white = (luminance * 4 / 3).min(u32::from(a)) as u8;
-            pixel[..3].fill(white);
-        }
-        let bitmap = unsafe { self.imaging_factory()?.CreateBitmapFromMemory(
-            width, height, &GUID_WICPixelFormat32bppPBGRA, stride, &pixels) }.ok()?;
-        bitmap.cast().ok()
-    }
-
     /// Converts a 32-bit HBITMAP. `alpha` selects straight alpha, premultiplied alpha or opaque pixels.
     pub fn wic_from_hbitmap(&self, bitmap: HBITMAP, alpha: BitmapAlpha) -> Option<IWICBitmapSource> {
         let mut section=DIBSECTION::default();
@@ -400,6 +381,35 @@ pub struct Canvas<'a> {
 
 impl Canvas<'_> {
     pub fn gfx(&self) -> &Gfx { self.gfx }
+
+    /// A virtual bookmark category, shared by the bar, menu and color picker.
+    /// A darker back and a brighter folded edge distinguish it from real links.
+    pub fn bookmark_folder(&self, slot: RectF, color: zsdesk_core::model::explorer::BookmarkColor) {
+        use zsdesk_core::model::explorer::BookmarkColor::*;
+        let (back, front) = match color {
+            Yellow => (0xd88c18, 0xf6bb3f),
+            Orange => (0xcf5c22, 0xf38c42),
+            Red    => (0xc33540, 0xf06568),
+            Pink   => (0xbe417f, 0xeb80b4),
+            Purple => (0x7642bd, 0xa17aea),
+            Blue   => (0x255dc3, 0x538ff1),
+            Teal   => (0x0d787c, 0x30b6ba),
+            Green  => (0x247744, 0x4fb879),
+            Gray   => (0x536276, 0x8c9aad),
+        };
+        let rgb=|n:u32| Color::rgba8((n>>16)as u8,(n>>8)as u8,n as u8,255);
+        let side=slot.w.min(slot.h).round();
+        if side<6.0{return;}
+        let s=side/16.;
+        let x=(slot.x+(slot.w-side)/2.).round();
+        let y=(slot.y+(slot.h-side)/2.).round();
+        let r=|dx:f32,dy:f32,w:f32,h:f32|RectF::new(x+dx*s,y+dy*s,w*s,h*s);
+        self.round(r(0.,2.,7.5,5.),1.6*s,rgb(back));
+        self.round(r(0.,4.,16.,10.),1.7*s,rgb(back));
+        self.round(r(1.3,5.2,13.4,3.),0.8*s,Color::rgba8(255,255,255,195));
+        self.round(r(0.,6.2,16.,8.),1.6*s,rgb(front));
+        self.stroke_round(r(0.,6.2,16.,8.),1.6*s,rgb(back).with_alpha(0.32),0.65*s);
+    }
     fn brush(&self, color: Color) -> &ID2D1SolidColorBrush { unsafe { self.brush.SetColor(&color.d2d()); } self.brush }
     pub fn clear_rect(&self, rect: RectF) {
         // Replace pixels (not blend) so DWM frame regions become truly transparent.

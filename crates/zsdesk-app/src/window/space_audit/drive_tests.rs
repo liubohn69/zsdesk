@@ -1,5 +1,38 @@
 use super::*;
 use std::time::Duration;
+#[test]
+fn added_web_cache_rules_are_scoped_and_keep_live_apps_and_documents() {
+    let f=Fixture::new();
+    let mut rule=f.rule(Filter::Web);
+    rule.owners=&["figma.","figma_agent"];
+    assert!(busy(&rule,Some(&HashSet::from(["figma.exe".into()]))));
+    assert!(busy(&rule,None));
+    assert!(!busy(&rule,Some(&HashSet::new())));
+    assert!(web_name("0ac2b523c21fb802_0"));
+    for file in ["model.blend","Cookies","design.fig","Local Storage","project.max","index.html","data_1.docx"]{
+        assert!(!web_name(file));
+    }
+}
+#[test]
+fn extended_apps_are_off_by_default_and_never_preselected() {
+    let f=Fixture::new();
+    let profile=f.root.join("explorer-session.json");
+    assert!(!super::super::extended_apps(&profile));
+    fs::write(f.root.join("cleanup-extended-apps.json"),b"true").unwrap();
+    assert!(super::super::extended_apps(&profile));
+    let mut rule=f.rule(Filter::Log);
+    rule.extended=true;
+    f.put("cache/session.log.1",30);
+    let row=f.find(&rule).unwrap();
+    let action=row.review.unwrap().action.unwrap();
+    assert!(!action.suggested()&&action.maintenance());
+    let plan=review::plan_for_test(&action).unwrap();
+    fs::write(f.root.join("cleanup-extended-apps.json"),b"false").unwrap();
+    assert!(!super::super::extended_apps(&profile));
+    let outcome=apply_plan(&plan,&profile,&AtomicBool::new(false),|_|panic!("rule disabled"),|_,_|{});
+    assert_eq!((outcome.0,outcome.1),(0,1));
+    assert!(outcome.2.unwrap().contains("规则已关闭"));
+}
 struct Fixture {
     root: PathBuf,
     volume: Disk,
@@ -32,6 +65,7 @@ impl Fixture {
     }
     fn rule(&self, kind: Filter) -> Rule {
         Rule {
+            extended:false,
             root: self.root.join("cache"),
             label: "test",
             kind,

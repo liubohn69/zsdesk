@@ -98,7 +98,6 @@ fn bookmark_and_address_navigation(runner: &Runner, output: &Path) -> Result<()>
             "first completed navigation must persist the real tab before preference changes");
         state.session.bookmarks = vec![Bookmark::link(90, "收藏目标".into(), ShellLocation::Path(shortcut), None)];
         state.session.ui.show_bookmarks = true;
-        state.session.ui.bookmark_display = zsdesk_core::model::explorer::BookmarkDisplay::Expanded;
         unsafe { state.rebuild_bookmarks(); state.open_bookmark(0, false); }
     }
     settled(runner)?;
@@ -110,6 +109,11 @@ fn bookmark_and_address_navigation(runner: &Runner, output: &Path) -> Result<()>
         if let Some(tree) = &state.tree {
             let original_tree = tree.hwnd();
             tree.refresh_quick_access()?;
+            // Native refresh may synthesize a click on the neighbouring root.
+            // Such a message used to open This PC after the following Back.
+            let mut extra=MSG::default();
+            ensure!(!unsafe{PeekMessageW(&mut extra,Some(runner.hwnd),WM_TREE_NAVIGATE,WM_TREE_NAVIGATE,PM_NOREMOVE)}.as_bool(),
+                "refreshing Quick access posted a folder open request");
             ensure!(tree.hwnd() == original_tree && unsafe { IsWindow(Some(original_tree)) }.as_bool(),
                 "quick access refresh replaced the rest of the navigation tree");
         }
@@ -212,7 +216,7 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
         pump(runner.hwnd, 40);
         ensure!(unsafe { GetFocus() } == edit, "address edit did not receive focus");
         let text = navigation::window_text(edit);
-        for (start, end) in [(0, -1), (2, 13)] {
+        for (start, end) in [(0, -1), (2, 13), (4,4)] {
             unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(end))); }
             let original = unsafe { SendMessageW(edit, EM_GETSEL, None, None) };
             let mut rect = RECT::default();
@@ -225,6 +229,15 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
             }
             let pixels = unsafe { std::slice::from_raw_parts(surface.bits, surface.pixel_bytes() as usize) };
             let dark = runner.slot.borrow().as_ref().unwrap().dark;
+            if start as isize==end {
+                let mut ink=0;
+                for p in pixels.chunks_exact(4) {
+                    ensure!(p[3]==255,"unselected address edit was transparent");
+                    if if dark{p[..3].iter().all(|v|*v>180)}else{p[..3].iter().all(|v|*v<90)}{ink+=1;}
+                }
+                ensure!(ink>8 && original==unsafe{SendMessageW(edit,EM_GETSEL,None,None)},"unreadable collapsed address in {scheme:?}");
+                continue;
+            }
             let fill = if dark { [255,207,145] } else {
                 use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_HIGHLIGHT};
                 let [r,g,b,_]=unsafe{GetSysColor(COLOR_HIGHLIGHT)}.to_le_bytes();[b,g,r]
@@ -500,6 +513,129 @@ fn isolated_navigation(name: &str, exercise: fn(&Path) -> Result<serde_json::Val
     let closed=unsafe { CloseDesktop(desktop) }!=0;let current=unsafe { GetForegroundWindow() };let mut pid=0;unsafe { GetWindowThreadProcessId(current,Some(&mut pid)); }
     let isolated=pid!=std::process::id();let report=serde_json::json!({"state":if checks.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":checks.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"test_did_not_activate":isolated,"foreground_unchanged":foreground==current,"desktop_switched":false});
     fs::write(output.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");checks?;ensure!(closed&&isolated,"desktop cleanup/isolation failed");Ok(())
+}
+
+#[test]
+#[ignore="Private desktop with generated images and video, no user folders or input"]
+fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
+    isolated_navigation("organizer",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let media=root.join("media");ensure!(media.join("B.mp4").is_file(),"missing generated fixtures");
+        // Exceed a single metadata timer batch, including when all handlers are cached.
+        for i in 0..64 {fs::copy(media.join("C.png"),media.join(format!("extra-{i}.png")))?;}
+        let isolated=root.join(format!("session-{}",std::process::id()));
+        fs::create_dir_all(&isolated)?;
+        let runner=create(&isolated)?;
+        go(&runner,&media)?;
+        let pin=media.join("项目");
+        let profile=runner.slot.borrow().as_ref().unwrap().config_path.clone();
+        let requested=media.join("C.png");
+        ensure!(!crate::instance::forward_selection(&root.join("another-profile.json"),&requested)?,"wrong profile accepted Listary request");
+        ensure!(crate::instance::forward_selection(&profile,&requested)?,"active window refused Listary request");
+        let start=Instant::now();
+        loop{
+            pump(runner.hwnd,10);
+            let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
+            if state.browser.as_ref().unwrap().selection_paths_limit(2)==[requested.to_string_lossy().to_string()]{break;}
+            ensure!(start.elapsed()<Duration::from_secs(5),"Listary selection missing");
+        }
+        println!("Direct file reveal completed after {:?}",start.elapsed());
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks"]{
+                state.apply_interface_choice(id);
+            }
+            state.mark_folder(pin.clone(),true);
+            let ui=storage::update_shared_ui(&state.config_path,|ui|{ui.file_colors.insert(pin.clone(),4);ui.clone()})?;
+            state.sync_tree_input(&ui);
+        }
+        settled(&runner)?;
+        unsafe{SetWindowPos(runner.hwnd,None,0,0,1780,820,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER)}?;
+        pump(runner.hwnd,300);
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            for index in 0..6{
+                let (_,rect)=state.organizer.sort_hint(index);
+                ensure!(!rect.is_empty() && state.chrome_hit(rect.x+rect.width/2,rect.y+rect.height/2)==Hit::QuickSort(index),
+                    "missing button {index}, row={:?}",state.layout.command_row);
+            }
+            ensure!(!state.organizer.bar.is_empty() && state.layout.browser.y>=state.organizer.bar.bottom(),"pin shelf overlap");
+            ensure!(state.session.ui.file_colors.get(&pin)==Some(&4),"color was lost");
+            let saved=storage::load(&state.config_path)?;
+            ensure!(saved.ui.pinned_folders.contains(&pin)&&saved.ui.folder_color_marks&&saved.ui.media_resolution,"settings not persisted");
+            ensure!(size_units::find_list(state.view_hwnd).is_some(),"no renderer for label colors");
+            state.sort_media(true);
+        }
+        let ordered=|expected:[&str;3]|->Result<()>{
+            let end=Instant::now()+Duration::from_secs(12);
+            loop{
+                pump(runner.hwnd,60);
+                let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
+                let names=state.browser.as_ref().unwrap().item_paths_limit(110).into_iter().filter_map(|s|{
+                    let leaf=Path::new(&s).file_name()?.to_str()?.to_string();
+                    (["A.png","B.mp4","C.png"].contains(&leaf.as_str())).then_some(leaf)
+                }).collect::<Vec<_>>();
+                if names==expected{return Ok(());}
+                ensure!(Instant::now()<end,"resolution mismatch, got {names:?} expected {expected:?}, status {}",state.status);
+            }
+        };
+        ordered(["C.png","B.mp4","A.png"])?;
+        {
+            use windows::core::Interface;
+            use windows::Win32::UI::Shell::{IFolderView2, IColumnManager, CM_ENUM_VISIBLE};
+            let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
+            let shell=unsafe{state.browser.as_ref().unwrap().current_view()}?;
+            let view:IFolderView2=shell.cast()?;
+            let cm:IColumnManager=shell.cast()?;
+            let mut columns=vec![windows::Win32::Foundation::PROPERTYKEY::default();unsafe{cm.GetColumnCount(CM_ENUM_VISIBLE)}? as usize];
+            unsafe{cm.GetColumns(CM_ENUM_VISIBLE,&mut columns)}?;
+            ensure!(columns.contains(&media_sort::DIMENSIONS),"dimensions column missing");
+            ensure!(unsafe{view.GetSortColumnCount()}? >= 2,"numeric width/height sort missing");
+        }
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.quick_sort(5);
+        }
+        ordered(["A.png","B.mp4","C.png"])?;
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.mark_folder(pin,true);
+            ensure!(state.organizer.bar.is_empty(),"unpin left an empty band");
+            state.browser.as_ref().unwrap().set_sort(zsdesk_windows::shell::commands::Column::Name,true)?;
+            state.refresh_sort_buttons();
+            ensure!(!state.media.enabled(),"native header change left media sorting active");
+            state.quick_sort(0);
+            ensure!(state.browser.as_ref().unwrap().sort()==Some((zsdesk_windows::shell::commands::Column::Name,false)),"name shortcut did not reverse order");
+        }
+        Ok(serde_json::json!({"mixed_media":true,"ascending_and_descending":true,"pin_restore":true,"color_list":true}))
+    })
+}
+#[test]
+#[ignore="Private desktop, excludes all user Recycle Bin items"]
+fn native_dark_recycle_tab_exit_keeps_themed_browser()->Result<()>{
+    isolated_navigation("dark-recycle-exit",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let runner=create(root)?;
+        let target=path(&runner);
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.session.ui.appearance.color_scheme=zsdesk_core::model::explorer::ColorScheme::Dark;
+            state.apply_theme();
+            state.session.tabs.push(ExplorerTab::new(2,ShellLocation::Shell{parsing_name:"shell:RecycleBinFolder".into(),title:"回收站".into(),pidl:None}));
+            state.session.active_tab=1;state.session.next_id=3;
+            state.reset_browser_host()?;unsafe{state.navigate_current();}
+        }
+        settled(&runner)?;
+        let source={
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            ensure!(state.dark && state.browser_role==BrowserRole::RecycleBin,"fixture did not enter dark bin");
+            let source=state.browser_source;unsafe{state.select_tab(0);}
+            ensure!(state.browser_source==source,"created a fresh unthemed container");source
+        };
+        settled(&runner)?;
+        ensure!(path(&runner)==target && runner.slot.borrow().as_ref().unwrap().browser_source==source,"lost themed browser");
+        Ok(serde_json::json!({"dark_container_preserved":true}))
+    })
 }
 
 #[test]

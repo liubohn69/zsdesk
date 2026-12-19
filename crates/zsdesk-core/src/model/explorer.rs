@@ -218,14 +218,42 @@ pub struct Bookmark {
     pub parent_id: Option<u64>,
     #[serde(default)]
     pub collapsed: bool,
+    /// Virtual categories have no filesystem path. Keep the color on the
+    /// bookmark so it survives renames, moves and concurrent ID remapping.
+    #[serde(default, skip_serializing_if = "BookmarkColor::is_default")]
+    pub category_color: BookmarkColor,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkColor {
+    Orange, Red, Pink, Purple, Blue, Teal, Green, Gray,
+    #[default]
+    #[serde(other)]
+    Yellow,
+}
+impl BookmarkColor {
+    pub const ALL: [Self; 9] = [Self::Yellow, Self::Orange, Self::Red, Self::Pink, Self::Purple,
+        Self::Blue, Self::Teal, Self::Green, Self::Gray];
+    fn is_default(&self) -> bool { *self == Self::Yellow }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Yellow=>"yellow", Self::Orange=>"orange", Self::Red=>"red",
+            Self::Pink=>"pink", Self::Purple=>"purple", Self::Blue=>"blue",
+            Self::Teal=>"teal", Self::Green=>"green", Self::Gray=>"gray",
+        }
+    }
+    pub fn from_key(key:&str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.key()==key)
+    }
 }
 
 impl Bookmark {
     pub fn link(id:u64,display_name:String,target:ShellLocation,parent_id:Option<u64>)->Self {
-        Self{id,display_name,target,is_folder:false,parent_id,collapsed:false}
+        Self{id,display_name,target,is_folder:false,parent_id,collapsed:false,category_color:BookmarkColor::default()}
     }
     pub fn folder(id:u64,display_name:String,parent_id:Option<u64>)->Self {
-        Self{id,display_name,target:ShellLocation::ThisPc,is_folder:true,parent_id,collapsed:false}
+        Self{id,display_name,target:ShellLocation::ThisPc,is_folder:true,parent_id,collapsed:false,category_color:BookmarkColor::default()}
     }
 }
 
@@ -427,10 +455,6 @@ pub enum FolderLayout { #[default] Single, Dual, Columns }
 
 #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum BookmarkDisplay { #[default] Expanded, Categories, Dropdown }
-
-#[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="snake_case")]
 pub enum NavigationDivider { #[default] Hover, Always, Hidden }
 impl NavigationDivider {
     pub fn visible(self,hovered:bool,dragging:bool)->bool{
@@ -498,6 +522,11 @@ pub struct ExplorerUi {
     pub reuse_folder_tabs: bool,
     pub limit_folder_tabs: bool,
     pub auto_name_width: bool,
+    pub quick_sort_bar: bool,
+    pub media_resolution: bool,
+    pub folder_pin_bar: bool,
+    pub folder_color_marks: bool,
+    pub pinned_folders: Vec<PathBuf>,
     pub fast_move: bool,
     pub fast_delete: bool,
     pub dual_pane: bool,
@@ -534,7 +563,6 @@ pub struct ExplorerUi {
     pub tree_width: i32,
     pub show_bookmarks: bool,
     pub bookmarks_on_right: bool,
-    pub bookmark_display:BookmarkDisplay,
     pub navigation_divider:NavigationDivider,
     pub interface_text_percent:u16,
     /// Right bookmark panel width in DIP.
@@ -623,12 +651,12 @@ fn new_tab_defaults_migrate_from_one_flag_and_round_trip_mixed_sources() {
 
 impl Default for ExplorerUi {
     fn default() -> Self {
-        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
+        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,pinned_folders:Vec::new(),fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, open_folders_in_new_tab:false, new_tab_sources:None,
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             confirm_close_tab:false, confirm_close_window:false,
             close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
-            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,bookmark_display:BookmarkDisplay::default(),navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
+            show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,
             search_include_development:false,search_index_metadata:false,search_pinyin_initials:false,search_idle_seconds:300,
@@ -712,6 +740,8 @@ impl ExplorerSession {
     }
 
     pub fn normalize(&mut self) {
+        self.ui.pinned_folders.retain(|p|p.is_absolute()&&p.file_name().is_some());
+        self.ui.pinned_folders.truncate(1024);
         if self.ui.search_backend.is_builtin(){self.ui.search_backend=SearchBackendPreference::NativeNtfs;}
         for keys in [&mut self.ui.context_menu.hidden_commands,&mut self.ui.context_menu.shown_commands]{
             keys.retain(|key|!key.is_empty()&&key.len()<=512&&!key.contains('\0'));keys.sort();keys.dedup();keys.truncate(1000);
@@ -751,6 +781,9 @@ impl ExplorerSession {
         self.next_id=self.next_id.max(self.bookmarks.iter().map(|b|b.id).max().unwrap_or(0).saturating_add(1));
         let mut seen=std::collections::HashSet::new();
         for index in 0..self.bookmarks.len() {
+            if !self.bookmarks[index].is_folder && self.bookmarks[index].target.as_path().is_none() {
+                self.bookmarks[index].category_color=BookmarkColor::default();
+            }
             if !seen.insert(self.bookmarks[index].id) {
                 let id=self.take_id();self.bookmarks[index].id=id;seen.insert(id);
             }
@@ -1051,6 +1084,21 @@ mod tests {
         let old:ExplorerTab=serde_json::from_str(r#"{"id":1,"history":["ThisPc"],"history_index":0}"#).unwrap();assert!(!old.locked);
     }
 
+    #[test]
+    fn category_color_roundtrips_without_changing_legacy_bookmarks() {
+        let mut folder=Bookmark::folder(44,"模型".into(),None);
+        let legacy=serde_json::to_value(&folder).unwrap();
+        assert!(legacy.get("category_color").is_none());
+        assert_eq!(serde_json::from_value::<Bookmark>(legacy).unwrap().category_color,BookmarkColor::Yellow);
+        for color in BookmarkColor::ALL {
+            folder.category_color=color;
+            assert_eq!(BookmarkColor::from_key(color.key()),Some(color));
+            assert_eq!(serde_json::from_slice::<Bookmark>(&serde_json::to_vec(&folder).unwrap()).unwrap(),folder);
+        }
+        let mut unknown=serde_json::to_value(&folder).unwrap();
+        unknown["category_color"]="future".into();
+        assert_eq!(serde_json::from_value::<Bookmark>(unknown).unwrap().category_color,BookmarkColor::Yellow);
+    }
     #[test]
     fn bookmark_categories_migrate_flat_entries_and_move_subtrees_without_losing_targets(){
         let mut session=ExplorerSession::default();

@@ -157,8 +157,11 @@ try {
         }
         $readme=@("ZSDesk $version $($definition.Name) — Windows x64",'',
             '运行 ZSDesk.exe 打开文件管理器；--classic-menu 使用原版菜单。',
-            '空间清理：文件窗口 … → 空间清理，或运行 ZSDesk.exe --cleanup。核对后勾选副本移入回收站。',
-            '快速访问：拖动固定项右侧的图钉可排序，选中固定项也可用 Ctrl+↑ / ↓。顺序保存在当前 ZSDesk 配置中。',
+            '空间清理可从命令栏“…”或空间清理.exe 打开。“清理规则”中可开启扩展应用缓存和旧日志，重新扫描后手动勾选。',
+            '≡ → 布局 → 排序与文件夹标记，可开启快捷排序、分辨率排序、文件夹置顶和颜色标记。',
+            '书签栏默认下拉。点分类或收藏文件夹的图标，再滑过相邻书签即可切换。点文件夹名称可直接打开。',
+            '≡ → 布局 → 导航窗格选项，开启图钉后拖动固定项的图钉或按 Ctrl+↑ / ↓ 调整顺序。',
+            '关于 ZSDesk 可查看反馈 QQ 群 1081902270。',
             'Ctrl+F 在主窗口搜索文件；Alt+P 切换预览窗格；空格打开快速预览。',
             'Ctrl+Shift+A 反向选择；地址栏支持 pwsh、powershell、nu 和 nushell。',
             '≡ → 系统集成 → 开机启动与全局快捷键：设置登录常驻及唤起主窗口搜索的全局快捷键。',
@@ -185,7 +188,9 @@ try {
             'File manager: menu → Language. Application text switches immediately.',
             'File names and Windows Shell labels retain their original language.',
             'Run ZSDesk.exe. Ctrl+F searches files; Alt+P toggles the preview pane; Space opens quick preview.',
-            'Run ZSDesk.exe --cleanup for storage cleanup. Drag a pin in Quick access to reorder folders locally.',
+            'Run ZSDesk.exe --cleanup. Additional app caches and logs are opt-in and require manual selection.',
+            'Under Layout, enable sort shortcuts, image and video resolution sorting, folder pins or color labels.',
+            'Click a category or a bookmarked folder icon, then hover to switch. Click a folder name to open it directly. Backspace returns to the previous level.',
             'Network share searches stay within the selected UNC folder or existing mapped network folder.',
             'Settings are preserved during updates. Exit ZSDesk before replacing portable files.',
             'Use portable.flag for a data folder beside the program, or --profile-dir for a separate configuration.',
@@ -216,7 +221,10 @@ try {
         Assert-Payload $stage $manifest
         $zip=Join-Path $WorkDir "$name.zip"
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,[IO.Compression.CompressionLevel]::Optimal,$false)
+        $compression=if([Enum]::IsDefined([IO.Compression.CompressionLevel],'SmallestSize')){
+            [IO.Compression.CompressionLevel]::SmallestSize
+        }else{[IO.Compression.CompressionLevel]::Optimal}
+        [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,$compression,$false)
         $archive=[IO.Compression.ZipFile]::OpenRead($zip)
         try { if ($archive.Entries.Count -ne $files.Count+1) { throw 'ZIP file count mismatch' } } finally { $archive.Dispose() }
         if ($InnoCompiler) {

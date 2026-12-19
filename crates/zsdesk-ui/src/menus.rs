@@ -1,6 +1,6 @@
 //! Menu definitions shared by the native Explorer chrome and desktop fences.
 pub use zsui::{core::Command as UiCommand, menu::{MenuItemSpec, MenuSpec}};
-use zsdesk_core::model::explorer::{BookmarkDisplay, NavigationDivider, AppearancePreferences, BackdropStyle, ColorScheme, CommandBarItem, CommandBarPreferences, ContextMenuMode, ContextMenuPreferences, ExplorerUi, PreviewProviderPreference, SearchBackendPreference};
+use zsdesk_core::model::explorer::{NavigationDivider, AppearancePreferences, BackdropStyle, ColorScheme, CommandBarItem, CommandBarPreferences, ContextMenuMode, ContextMenuPreferences, ExplorerUi, PreviewProviderPreference, SearchBackendPreference};
 
 pub fn entry(label: &str, id: &str, enabled: bool, checked: bool) -> MenuItemSpec {
     let item = MenuItemSpec::command(label, UiCommand::custom(id)).checked(checked);
@@ -136,6 +136,7 @@ pub fn more_menu(has_selection: bool, network: bool) -> MenuSpec {
 /// like their Windows 11 counterparts.
 pub fn command_glyph(id: &str) -> Option<(&'static str, bool)> {
     Some(match id {
+        _ if id.starts_with("link-") => (crate::theme::glyph::FOLDER,true),
         "bookmark-category" | "new-folder" => (crate::theme::glyph::FOLDER, true),
         "developer-storage" => ("\u{E74D}", true),
         "reveal-result" => (crate::theme::glyph::FOLDER, false),
@@ -221,6 +222,13 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
         entry(zsdesk_core::i18n::text("按文件名自动调整名称列宽"), "auto-name-width", true, ui.auto_name_width),
+        submenu(zsdesk_core::i18n::text("排序与文件夹标记"),vec![
+            entry(zsdesk_core::i18n::text("命令栏显示快捷排序"),"quick-sort-bar",true,ui.quick_sort_bar),
+            entry(zsdesk_core::i18n::text("图片与视频分辨率排序"),"media-resolution",true,ui.media_resolution),
+            MenuItemSpec::Separator,
+            entry(zsdesk_core::i18n::text("置顶常用文件夹"),"folder-pin-bar",true,ui.folder_pin_bar),
+            entry(zsdesk_core::i18n::text("在列表中显示颜色标记"),"folder-color-marks",true,ui.folder_color_marks),
+        ]),
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
         submenu(zsdesk_core::i18n::text("界面字号"),vec![
@@ -232,11 +240,6 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
         ]),
         entry(zsdesk_core::i18n::text("收藏栏"), "interface-bookmarks", true, ui.show_bookmarks),
         entry(zsdesk_core::i18n::text("资源管理器托盘图标"), "explorer-tray", true, ui.explorer_tray),
-        submenu(zsdesk_core::i18n::text("收藏栏样式"),vec![
-            entry(zsdesk_core::i18n::text("栏内展开分类"),"bookmarks-display-expanded",true,ui.bookmark_display==BookmarkDisplay::Expanded),
-            entry(zsdesk_core::i18n::text("分类下拉菜单"),"bookmarks-display-categories",true,ui.bookmark_display==BookmarkDisplay::Categories),
-            entry(zsdesk_core::i18n::text("单个收藏下拉按钮"),"bookmarks-display-dropdown",true,ui.bookmark_display==BookmarkDisplay::Dropdown),
-        ]),
         submenu(zsdesk_core::i18n::text("收藏栏位置"),vec![
             entry(zsdesk_core::i18n::text("上方"),"bookmarks-placement-top",true,!ui.bookmarks_on_right),
             entry(zsdesk_core::i18n::text("右侧"),"bookmarks-placement-right",true,ui.bookmarks_on_right),
@@ -430,9 +433,6 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "interface-text-115"=>ui.interface_text_percent=115,
         "interface-text-130"=>ui.interface_text_percent=130,
         "interface-text-150"=>ui.interface_text_percent=150,
-        "bookmarks-display-expanded"=>ui.bookmark_display=BookmarkDisplay::Expanded,
-        "bookmarks-display-categories"=>ui.bookmark_display=BookmarkDisplay::Categories,
-        "bookmarks-display-dropdown"=>ui.bookmark_display=BookmarkDisplay::Dropdown,
         "navigation-divider-hover"=>ui.navigation_divider=NavigationDivider::Hover,
         "navigation-divider-always"=>ui.navigation_divider=NavigationDivider::Always,
         "navigation-divider-hidden"=>ui.navigation_divider=NavigationDivider::Hidden,
@@ -492,6 +492,10 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "reuse-folder-tabs"=>ui.reuse_folder_tabs=!ui.reuse_folder_tabs,
         "limit-folder-tabs"=>ui.limit_folder_tabs=!ui.limit_folder_tabs,
         "auto-name-width"=>ui.auto_name_width=!ui.auto_name_width,
+        "quick-sort-bar"=>ui.quick_sort_bar=!ui.quick_sort_bar,
+        "media-resolution"=>ui.media_resolution=!ui.media_resolution,
+        "folder-pin-bar"=>ui.folder_pin_bar=!ui.folder_pin_bar,
+        "folder-color-marks"=>ui.folder_color_marks=!ui.folder_color_marks,
         "fast-move"=>ui.fast_move=!ui.fast_move,
         "fast-delete"=>ui.fast_delete=!ui.fast_delete,
         "side-tabs-width-reset"=>ui.side_tabs_width=210,
@@ -697,11 +701,10 @@ pub fn tab_list_menu(titles: &[String], active: usize, can_restore: bool) -> Men
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]fn all_bookmark_and_divider_modes_and_font_presets_apply_and_roundtrip(){
+    #[test]fn bookmark_style_is_implicit_and_divider_and_font_presets_roundtrip(){
         let mut ui=ExplorerUi::default();
-        for (id,mode) in [("expanded",BookmarkDisplay::Expanded),("categories",BookmarkDisplay::Categories),("dropdown",BookmarkDisplay::Dropdown)]{
-            assert!(apply_interface_setting(&mut ui,&format!("bookmarks-display-{id}")));assert_eq!(ui.bookmark_display,mode);
-        }
+        let all=nested_ids(&interface_settings_menu(&ui));
+        assert!(!all.iter().any(|id|id.starts_with("bookmarks-display-")||id=="bookmark-hover-switch"));
         for (id,idle,hover) in [("always",true,true),("hover",false,true),("hidden",false,false)]{
             assert!(apply_interface_setting(&mut ui,&format!("navigation-divider-{id}")));
             assert_eq!(ui.navigation_divider.visible(false,false),idle);assert_eq!(ui.navigation_divider.visible(true,false),hover);
@@ -910,6 +913,20 @@ mod tests {
         assert_eq!(ui.tab_sources(), NewTabSources::uniform(true));
         assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
         assert_eq!(ui.tab_sources(), NewTabSources::uniform(false));
+    }
+
+    #[test]
+    fn organizer_features_are_opt_in_and_independent(){
+        let mut ui=ExplorerUi::default();
+        assert!(!ui.quick_sort_bar&&!ui.media_resolution&&!ui.folder_pin_bar&&!ui.folder_color_marks);
+        let baseline=ui.clone();
+        let all=nested_ids(&interface_settings_menu(&ui));
+        for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks"]{
+            assert!(all.contains(&id.to_owned()));
+            assert!(apply_interface_setting(&mut ui,id));
+            assert!(apply_interface_setting(&mut ui,id));
+            assert_eq!(ui,baseline);
+        }
     }
 
     #[test]

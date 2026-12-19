@@ -54,6 +54,7 @@ fn push(
     let root: PathBuf = base.join(rel).components().collect();
     if inside(scope, &root) {
         out.push(Rule {
+            extended: false,
             root,
             label,
             kind,
@@ -461,5 +462,178 @@ pub(super) fn definitions(scope: &Path, rules: &Rules, example: bool) -> Vec<Rul
             }
         }
     }
+    if rules.extended_apps && rules.user_caches {
+        out.extend(extra_rules(
+            scope,
+            rules,
+            dirs::data_local_dir().as_deref(),
+            dirs::data_dir().as_deref(),
+        ));
+    }
     out
+}
+fn extra_rules(
+    scope: &Path,
+    rules: &Rules,
+    local: Option<&Path>,
+    roam: Option<&Path>,
+) -> Vec<Rule> {
+    let mut out = Vec::new();
+    if let Some(local) = local.filter(|p| inside(scope, p)) {
+        for (rel, label, kind, owners, depth) in [
+            (
+                "NVIDIA Corporation/NVIDIA App/Logs",
+                "NVIDIA App 旧日志",
+                Filter::Log,
+                &["nvidia", "nvcontainer"][..] as &'static [&'static str],
+                3,
+            ),
+            (
+                "Autodesk/Autodesk Access/Logs",
+                "Autodesk Access 旧日志",
+                Filter::Log,
+                &["adskaccess", "adskidentity", "autodesk"],
+                3,
+            ),
+            (
+                "EpicGamesLauncher/Saved/Logs",
+                "Epic Games 旧日志",
+                Filter::Log,
+                &["epicgameslauncher", "epicwebhelper"],
+                1,
+            ),
+            (
+                "AMD/DxCache",
+                "AMD 图形缓存",
+                Filter::View,
+                &["radeonsoftware", "amdsoftware"],
+                2,
+            ),
+        ] {
+            push(&mut out, scope, local, rel, label, kind, owners, depth);
+        }
+        for (prefix, label, owners) in [
+            (
+                "Google/Chrome Beta/User Data",
+                "Chrome Beta 网页缓存",
+                &["chrome.", "googlechrome"][..] as &'static [&'static str],
+            ),
+            (
+                "Google/Chrome SxS/User Data",
+                "Chrome Canary 网页缓存",
+                &["chrome.", "googlechrome"],
+            ),
+            (
+                "Microsoft/Edge Beta/User Data",
+                "Edge Beta 网页缓存",
+                &["msedge", "microsoftedge"],
+            ),
+            (
+                "Microsoft/Edge Dev/User Data",
+                "Edge Dev 网页缓存",
+                &["msedge", "microsoftedge"],
+            ),
+            (
+                "Microsoft/Edge SxS/User Data",
+                "Edge Canary 网页缓存",
+                &["msedge", "microsoftedge"],
+            ),
+        ] {
+            for profile in children(&local.join(prefix), rules) {
+                let id = name(&profile);
+                if id == "default"
+                    || id.strip_prefix("profile ").is_some_and(|value| {
+                        !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+                    })
+                {
+                    browser(&mut out, scope, &profile, label, owners);
+                }
+            }
+        }
+    }
+    if let Some(roam) = roam.filter(|p| inside(scope, p)) {
+        for (rel, label, kind, owners, depth) in [
+            (
+                "Cursor/logs",
+                "Cursor 旧日志",
+                Filter::Log,
+                &["cursor."][..] as &'static [&'static str],
+                4,
+            ),
+            (
+                "Code - Insiders/logs",
+                "VS Code Insiders 旧日志",
+                Filter::Log,
+                &["code", "vscode"],
+                4,
+            ),
+            (
+                "Windsurf/logs",
+                "Windsurf 旧日志",
+                Filter::Log,
+                &["windsurf."],
+                4,
+            ),
+            (
+                "Postman/logs",
+                "Postman 旧日志",
+                Filter::Log,
+                &["postman."],
+                2,
+            ),
+            ("Figma/logs", "Figma 旧日志", Filter::Log, &["figma."], 2),
+        ] {
+            push(&mut out, scope, roam, rel, label, kind, owners, depth);
+        }
+        for (dir, title, owners) in [
+            (
+                "Windsurf",
+                "Windsurf 网页缓存",
+                &["windsurf."][..] as &'static [&'static str],
+            ),
+            ("Postman", "Postman 网页缓存", &["postman."]),
+            ("Figma", "Figma 网页缓存", &["figma.", "figma_agent"]),
+            ("Notion", "Notion 网页缓存", &["notion."]),
+            ("Typora", "Typora 网页缓存", &["typora."]),
+            (
+                "GitHub Desktop",
+                "GitHub Desktop 网页缓存",
+                &["githubdesktop."],
+            ),
+            ("DingTalk", "钉钉网页缓存", &["dingtalk.", "dingtalkapp"]),
+            (
+                "Microsoft/Teams/EBWebView/Default",
+                "Teams WebView 网页缓存",
+                &["teams.", "ms-teams.", "msedgewebview2"],
+            ),
+            ("Opera Software/Opera Stable", "Opera 网页缓存", &["opera."]),
+            (
+                "Opera Software/Opera GX Stable",
+                "Opera GX 网页缓存",
+                &["opera."],
+            ),
+        ] {
+            browser(&mut out, scope, &roam.join(dir), title, owners);
+        }
+    }
+    for rule in &mut out {
+        rule.extended = true;
+    }
+    out
+}
+#[test]
+fn extra_catalog_is_scoped_to_specific_app_subdirectories() {
+    let scope = Path::new(r"E:\fixtures");
+    let rules = Rules::default();
+    let extra = extra_rules(scope, &rules, None, Some(&scope.join("roam")));
+    assert!(extra
+        .iter()
+        .any(|r| r.label == "Figma 网页缓存" && r.root.ends_with("Cache/Cache_Data")));
+    assert!(extra
+        .iter()
+        .all(|r| r.extended && !r.owners.is_empty() && r.root.starts_with(scope)));
+    assert!(!extra
+        .iter()
+        .any(|r| r.root.ends_with("User") || r.root.ends_with("Local Storage")));
+    assert!(extra_rules(scope, &rules, None, Some(Path::new(r"C:\other"))).is_empty());
 }

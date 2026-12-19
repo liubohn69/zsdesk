@@ -26,8 +26,15 @@ pub(super) fn most_recent_folder(profile:&Path)->Option<PathBuf>{
         after=Some(window);
         if !unsafe{IsWindowVisible(window)}.as_bool() || !super::tab_transfer::profile_window(window,profile){continue;}
         let Ok(endpoint)=(unsafe{FindWindowExW(Some(window),None,CLASS,None)})else{continue;};
-        let mut units=vec![0u16;32768];
-        let count=unsafe{GetWindowTextW(endpoint,&mut units)}.max(0) as usize;
+        let mut units=vec![0u16;512];
+        let mut count=unsafe{GetWindowTextW(endpoint,&mut units)}.max(0) as usize;
+        if count+1==units.len(){
+            units.resize(32769,0);
+            count=unsafe{GetWindowTextW(endpoint,&mut units)}.max(0) as usize;
+            if count>=32768{return None;}
+        }
+        if !super::tab_transfer::profile_window(window,profile)
+            ||unsafe{FindWindowExW(Some(window),None,CLASS,None)}.ok()!=Some(endpoint){continue;}
         let path=PathBuf::from(std::ffi::OsString::from_wide(&units[..count]));
         return path.is_absolute().then_some(path);
     }

@@ -33,7 +33,10 @@ internal static class Program
             if (tab == null) return 7;
             string folder = tab.GetCurrentFolder().GetAwaiter().GetResult();
             if (!string.Equals(folder, args[1], StringComparison.Ordinal)) return 8;
-            Console.WriteLine("Listary IGetFolder contract passed.");
+            var duration = System.Diagnostics.Stopwatch.StartNew();
+            for (var i=0; i<200; i++)
+                if (!string.Equals(tab.GetCurrentFolder().GetAwaiter().GetResult(),args[1],StringComparison.Ordinal)) return 9;
+            Console.WriteLine("Listary 200 reads in {0} ms.",duration.ElapsedMilliseconds);
             return 0;
         }
         catch (Exception error)

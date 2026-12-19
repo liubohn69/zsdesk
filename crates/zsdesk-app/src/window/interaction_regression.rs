@@ -440,8 +440,11 @@ fn locked_tabs_and_bookmark_drag(output:&std::path::Path)->Result<serde_json::Va
         ensure!(storage::load(&state.config_path)?.ui.bookmarks_on_right==vertical,"bookmark placement did not persist");}
     let folder=rect(20)?;drag(rect(21)?,POINT{x:folder.x+folder.width/2,y:folder.y+folder.height/2});
     ensure!(runner.slot.borrow().as_ref().unwrap().session.bookmarks.iter().find(|b|b.id==21).unwrap().parent_id==Some(20),"drag into category failed");
-    let root={let slot=runner.slot.borrow();let row=slot.as_ref().unwrap().layout.bookmarks_row;if vertical{POINT{x:row.x+row.width/2,y:row.bottom()-10}}else{POINT{x:row.right()-10,y:row.y+row.height/2}}};
-    drag(rect(21)?,root);
+    // A nested link now lives in the dropdown. Exercise the same move-to-root
+    // action as its menu instead of dragging an invisible child from the bar.
+    {let mut guard=runner.slot.borrow_mut();let state=guard.as_mut().unwrap();
+        ensure!(state.bookmark_order.len()==2,"nested item leaked into the bar");
+        state.move_bookmark_to(21,None,None);}
     ensure!(runner.slot.borrow().as_ref().unwrap().session.bookmarks.iter().find(|b|b.id==21).unwrap().parent_id.is_none(),"drag out to root failed");
     let folder=rect(20)?;drag(rect(22)?,if vertical{POINT{x:folder.x+folder.width/2,y:folder.y+1}}else{POINT{x:folder.x+1,y:folder.y+folder.height/2}});
     ensure!(runner.slot.borrow().as_ref().unwrap().session.bookmarks[0].id==22,"sibling drag ordering failed");
@@ -450,25 +453,99 @@ fn locked_tabs_and_bookmark_drag(output:&std::path::Path)->Result<serde_json::Va
         let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();state.save();
         let saved=storage::load(&state.config_path)?;ensure!(saved.bookmarks==state.session.bookmarks,"category order did not persist");ensure!(saved.secondary_pane.tabs[0].locked,"hidden lock did not persist");
         let native=state.browser.as_ref().unwrap().view_window();let saved_items=state.session.bookmarks.clone();
-        for style in ["bookmarks-display-categories","bookmarks-display-dropdown","bookmarks-display-expanded"]{
-            state.apply_interface_choice(style);
-            ensure!(state.browser.as_ref().unwrap().view_window()==native,"bookmark presentation recreated the file view");
-            if style.ends_with("dropdown"){let r=state.layout.bookmark_overflow;ensure!(state.layout.bookmarks_row.is_empty()&&state.chrome_hit(r.x+1,r.y+1)==Hit::BookmarkOverflow,"dropdown unreachable");}
-        }
         for mode in ["always","hidden","hover"]{state.apply_interface_choice(&format!("navigation-divider-{mode}"));
             let r=state.layout.splitter;if !r.is_empty(){ensure!(state.chrome_hit(r.x+1,r.y+1)==Hit::Splitter,"divider drag area lost");}}
+        ensure!(saved_items==state.session.bookmarks,"appearance settings changed bookmark data");
+        ensure!(native.is_some(),"missing file view before bookmark color exercise");
+        use zsdesk_core::model::explorer::BookmarkColor;
+        state.apply_interface_choice("bookmarks-placement-top");
+        state.session.bookmarks=vec![
+            Bookmark::folder(20,"常用项目".into(),None),
+            Bookmark::folder(21,"模型库".into(),None),
+            Bookmark::folder(22,"材质贴图".into(),None),
+            Bookmark::folder(23,"效果图".into(),None),
+            Bookmark::folder(24,"交付归档".into(),None),
+            Bookmark::folder(25,"室内模型".into(),Some(21)),
+            Bookmark::link(26,"项目目录".into(),ShellLocation::Path(output.into()),Some(21)),
+        ];
+        state.session.next_id=27;
+        state.save();
+        for (id,color) in [(21,BookmarkColor::Blue),(22,BookmarkColor::Green),(23,BookmarkColor::Purple),(24,BookmarkColor::Orange),(25,BookmarkColor::Teal)]{
+            state.set_category_color(id,color);
+        }
+        let profile=storage::load(&state.config_path)?;
+        ensure!(profile.bookmarks.iter().find(|b|b.id==21).unwrap().category_color==BookmarkColor::Blue,"lost custom category color");
+        ensure!(profile.bookmarks.iter().find(|b|b.id==25).unwrap().category_color==BookmarkColor::Teal,"lost nested category color");
+        ensure!(state.layout.bookmarks.len()==5,"nested bookmark leaked onto top row");
+        for (i,r) in state.layout.bookmarks.iter().enumerate(){
+            for x in [r.x+state.s(10),r.x+state.s(32),r.right()-1]{
+                ensure!(state.chrome_hit(x,r.y+r.height/2)==Hit::Bookmark(i),"icon or text has a dead region");
+            }
+        }
+        state.hover=Hit::Bookmark(1);
+        state.paint();
+        let bar=state.layout.bookmarks_row;
+        let surface=state.surface.as_ref().context("bookmark bar image")?;
+        let width=(state.layout.bookmarks.last().unwrap().right()-bar.x+state.s(12)).min(bar.width);
+        let len=(width*bar.height*4) as u32;
+        let mut bmp=Vec::from(*b"BM");bmp.extend((54+len).to_le_bytes());bmp.extend([0;4]);bmp.extend(54u32.to_le_bytes());
+        bmp.extend(40u32.to_le_bytes());bmp.extend(width.to_le_bytes());bmp.extend((-bar.height).to_le_bytes());
+        bmp.extend(1u16.to_le_bytes());bmp.extend(32u16.to_le_bytes());bmp.extend([0;4]);bmp.extend(len.to_le_bytes());bmp.extend([0;16]);
+        let pixels=unsafe{std::slice::from_raw_parts(surface.bits,surface.pixel_bytes() as usize)};
+        for y in bar.y..bar.bottom(){let at=((y*surface.width+bar.x)*4)as usize;bmp.extend(&pixels[at..at+(width*4)as usize]);}
+        fs::write(output.join("bookmarks.bmp"),bmp)?;
+        ensure!(state.browser.as_ref().unwrap().view_window()==native,"color change recreated the file view");
+        // Exercise the real modal loop on this private desktop. Navigate into a
+        // folder below the fold, go back, then choose its previous sibling.
+        let original=state.session.bookmarks.clone();
+        // One real category followed by ordinary path bookmarks, as in a
+        // migrated profile. Exercise the posted mouse moves on the private desktop.
+        state.session.bookmarks=vec![Bookmark::folder(1,"项目".into(),None)];
+        for id in 2..=7 {
+            state.session.bookmarks.push(Bookmark::link(id,format!("收藏 {id}"),ShellLocation::Path(output.into()),None));
+        }
+        unsafe{state.rebuild_bookmarks();}
+        ensure!(state.layout.bookmarks.len()==7,"folder bookmark row missing");
+        for (slot,offset) in [(1,10),(2,32),(5,10)]{
+            let r=state.layout.bookmarks[slot];
+            let p=LPARAM((((r.y+r.height/2)as u16 as u32)<<16 | ((r.x+state.s(offset))as u16 as u32))as isize);
+            unsafe{
+                PostMessageW(Some(runner.hwnd),WM_MOUSEMOVE,WPARAM(0),p)?;
+                for key in [VK_HOME,VK_RETURN]{
+                    PostMessageW(Some(runner.hwnd),WM_KEYDOWN,WPARAM(key.0 as usize),LPARAM(0))?;
+                }
+            }
+            let result=state.track_bookmark_dropdown(Some(1),state.layout.bookmarks[0]);
+            ensure!(result==Some(format!("link-{}",slot+1)),"hover on ordinary bookmark {slot} returned {result:?}");
+        }
+        println!("One category and six folder bookmarks switched on both the icon and text");
+        state.session.bookmarks=original.clone();
+        unsafe{state.rebuild_bookmarks();}
+        for id in 40..80 {
+            state.session.bookmarks.push(Bookmark::link(id,format!("模型-{id}"),ShellLocation::ThisPc,Some(21)));
+        }
+        state.session.bookmarks.push(Bookmark::folder(80,"更多模型".into(),Some(21)));
+        state.session.bookmarks.push(Bookmark::link(81,"内部".into(),ShellLocation::ThisPc,Some(80)));
+        for key in [VK_END,VK_UP,VK_UP,VK_RETURN,VK_BACK,VK_UP,VK_RETURN,VK_ESCAPE]{
+            unsafe{PostMessageW(Some(runner.hwnd),WM_KEYDOWN,WPARAM(key.0 as usize),LPARAM(0))?;}
+        }
+        let choice=state.track_bookmark_dropdown(Some(21),state.layout.bookmarks[1]);
+        state.session.bookmarks=original;
+        ensure!(choice.as_deref()==Some("link-79"),"return lost the active row in a long dropdown: {choice:?}");
+        ensure!(!zsdesk_windows::flyout::is_open(),"bookmark menu stayed active after choosing");
+        println!("Backspace retained the highlighted child in a 43-row category");
         let get_height=|font:HFONT|{use windows::Win32::Graphics::Gdi::{LOGFONTW,GetObjectW};let mut lf=LOGFONTW::default();unsafe{GetObjectW(font.into(),size_of::<LOGFONTW>() as i32,Some((&mut lf as *mut LOGFONTW).cast()))};lf.lfHeight.abs()};
         let before=get_height(state.font);
         for percent in [150,115,130,100]{state.apply_interface_choice(&format!("interface-text-{percent}"));
             ensure!((get_height(state.font)-before*percent/100).abs()<=1,"native edit font did not scale");
             ensure!(storage::load(&state.config_path)?.ui.interface_text_percent==percent as u16,"font size did not persist");}
-        ensure!(saved_items==state.session.bookmarks,"appearance settings changed bookmark data");
+        ensure!(profile.bookmarks==state.session.bookmarks,"text scaling changed bookmark colors");
         state.session.secondary_pane.tabs[0].locked=false;state.session.tabs[0].locked=true;
     }
     unsafe{SendMessageW(runner.hwnd,WM_CLOSE,None,None);}
     ensure!(!unsafe{IsWindow(Some(runner.hwnd))}.as_bool(),"window close was blocked by a tab lock");
     Ok(serde_json::json!({"locked_shortcuts_middle_double":true,"locked_close_groups":true,"window_close_with_locked_tabs":true,"hidden_pane_lock":true,
-        "os_session_shutdown_allowed":true,"bookmark_drag_into_category":true,"bookmark_drag_to_root":true,"bookmark_sibling_order":true,"bookmark_top_and_right_layouts":true,"persisted_categories_and_locks":true}))
+        "os_session_shutdown_allowed":true,"bookmark_drag_into_category":true,"bookmark_move_to_root":true,"bookmark_sibling_order":true,"bookmark_top_and_right_layouts":true,"persisted_categories_and_locks":true}))
 }
 
 #[test]

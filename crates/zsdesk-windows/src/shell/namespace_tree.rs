@@ -793,8 +793,13 @@ unsafe fn system_icon_indices(item: &IShellItem) -> Option<(i32, i32)> {
 #[allow(non_snake_case)]
 impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
     fn OnItemClick(&self, shell_item: Ref<IShellItem>, hit_test: u32, click_type: u32) -> Result<()> {
-        // Click events represent actual input; unlike selection notifications,
-        // they must override any pending programmatic synchronization.
+        // Removing the selected Quick access root can report a synthetic
+        // click on its neighbour (usually This PC). Rebuilding the tree must
+        // never enqueue an open request. Actual clicks outside the synchronous
+        // refresh still supersede pending background expansion.
+        if self.syncing.get() != 0 {
+            return Err(Error::from_hresult(S_FALSE));
+        }
         self.cancel_sync();
         #[cfg(test)]
         CLICK_TRACE.with(|trace| trace.borrow_mut().push((hit_test, click_type,

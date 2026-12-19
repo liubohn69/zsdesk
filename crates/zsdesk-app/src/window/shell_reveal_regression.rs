@@ -15,7 +15,7 @@ use windows::{core::Interface,Win32::{System::{Com::{CoCreateInstance,CLSCTX_LOC
 struct Apartment;
 impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}
 struct Runner{hwnd:HWND,slot:Box<Slot>}
-impl Drop for Runner{fn drop(&mut self){let _=unsafe{DestroyWindow(self.hwnd)};}}
+impl Drop for Runner{fn drop(&mut self){if self.slot.borrow().is_some(){let _=unsafe{DestroyWindow(self.hwnd)};}}}
 
 fn pump(){
     for _ in 0..512{
@@ -173,15 +173,19 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
         let initial = root.join("initial");
         let folder = root.join("中文 fixture");
         fs::create_dir_all(&initial)?;
+        for i in 0..180 {fs::write(initial.join(format!("cold-{i:03}.txt")),b"first open")?;}
+        let launch_file=initial.join("cold-156.txt");
         fs::create_dir_all(&folder)?;
         let file = folder.join("定位, 1.txt");
         let other = folder.join("定位, 2.txt");
         for path in [&file, &other] { fs::write(path, b"owned reveal fixture")?; }
+        for i in 0..180 { fs::write(folder.join(format!("list-{i:03}.txt")),b"row")?; }
         let mut session = ExplorerSession::default();
         session.tabs = vec![ExplorerTab::new(1, ShellLocation::Path(initial.clone()))];
         session.active_tab = 0;
         session.next_id = 2;
         session.ui.show_tree = false;
+        session.ui.confirm_close_window = false;
         unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
@@ -190,7 +194,8 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
         let class = windows::core::w!("ZSDesk.Native.RevealBurstFixture");
         unsafe { RegisterClassW(&WNDCLASSW { hInstance: instance, lpfnWndProc: Some(window_proc),
             lpszClassName: class, ..Default::default() }); }
-        let slot = Box::new(RefCell::new(Some(WindowState::new(session, root.join("profile/explorer-session.json"), None, false))));
+        let slot = Box::new(RefCell::new(Some(WindowState::new(session, root.join("profile/explorer-session.json"),
+            Some(launch_file.file_name().unwrap().to_owned()), false))));
         let hwnd = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, class, None, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             80, 80, 1040, 700, None, None, Some(instance), Some((&*slot as *const Slot).cast())) }?;
         let runner = Runner { hwnd, slot };
@@ -203,10 +208,15 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
             unsafe { SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&packet as *const _ as isize))) }.0 == 1
         };
         let start = encode(&initial, &[]).unwrap();
+        let cold = encode(&initial,std::slice::from_ref(&launch_file)).unwrap();
         let open = encode(&folder, &[]).unwrap();
         let select = encode(&folder, std::slice::from_ref(&file)).unwrap();
         let different = encode(&folder, std::slice::from_ref(&other)).unwrap();
         wait_for("initial folder", || send(VERIFY_TAG, &start))?;
+        wait_for("first launch did not reveal the requested file", || send(VERIFY_TAG,&cold))?;
+        ensure!(runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().focused_selection_visible()==Some(true),
+            "first launch selection stayed off screen");
+        println!("Cold launch located target without a second request");
         {
             let held = runner.slot.borrow_mut();
             let packet = COPYDATASTRUCT { dwData: COPYDATA_TAG, cbData: open.len() as u32, lpData: open.as_ptr().cast_mut().cast() };
@@ -236,11 +246,74 @@ fn native_forwarded_burst_opens_one_tab_and_confirms_late_selection() -> Result<
         ensure!(!send(VERIFY_TAG, &select), "stale selection confirmed");
         ensure!(send(COPYDATA_TAG, &start), "switching back refused");
         wait_for("initial folder again", || send(VERIFY_TAG, &start))?;
-        let slot = runner.slot.borrow();
-        let state = slot.as_ref().unwrap();
-        ensure!(state.session.tabs.len()==2 && state.open_requests.is_empty() && state.open_inbox.is_empty(),
-            "extra tabs or work remained");
+        {
+            let slot = runner.slot.borrow();
+            let state = slot.as_ref().unwrap();
+            ensure!(state.session.tabs.len()==2 && state.open_requests.is_empty() && state.open_inbox.is_empty(),
+                "extra tabs or work remained");
+        }
         println!("96 repeated opens, one new tab, folder={folder_ms}ms, exact selection={select_ms}ms");
+        // The receiver is already open. Explorer reported a selected item
+        // before the guard acknowledged the mask but nothing on the next read.
+        let recovered=crate::explorer_forwarder::first_wechat_packet(&folder,&file)?;
+        ensure!(send(COPYDATA_TAG,&recovered),"warm reveal refused");
+        wait_for("first pre-mask selection lost by warm receiver",||send(VERIFY_TAG,&select))?;
+        ensure!(!send(VERIFY_TAG,&different),"warm reveal selected an unrelated item");
+        println!("Warm receiver located the exact file from the pre-mask selection in one request");
+        ensure!(send(COPYDATA_TAG,&start),"switch after warm reveal refused");
+        wait_for("initial folder after warm reveal",||send(VERIFY_TAG,&start))?;
+        // Reopen a saved tab with a different explicit selection. Check the
+        // native view after layout and simulate a late scroll without input.
+        let far = folder.join("list-165.txt");
+        let far_request=encode(&folder,std::slice::from_ref(&far)).unwrap();
+        ensure!(send(COPYDATA_TAG,&far_request),"long-list reveal refused");
+        wait_for("long-list selection not visible",||send(VERIFY_TAG,&far_request))?;
+        {
+            use windows::Win32::UI::Shell::{IFolderView2, SVSI_ENSUREVISIBLE};
+            let slot=runner.slot.borrow();
+            let browser=slot.as_ref().unwrap().browser.as_ref().unwrap();
+            let shell=unsafe{browser.current_view()}?;
+            let view:IFolderView2=shell.cast()?;
+            let focus=unsafe{view.GetFocusedItem()}?;
+            ensure!(browser.focused_selection_visible()==Some(true),"initial target not in viewport");
+            let away=if focus<90{175}else{2};
+            let pidl=unsafe{view.Item(away)}?;
+            let shifted=unsafe{shell.SelectItem(pidl,SVSI_ENSUREVISIBLE.0 as u32|0x8000_0000)};
+            unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(pidl.cast()))};
+            shifted?;
+            drop(slot);
+            let until=Instant::now()+Duration::from_millis(155);
+            while Instant::now()<until {pump();thread::sleep(Duration::from_millis(6));}
+            let slot=runner.slot.borrow();
+            let browser=slot.as_ref().unwrap().browser.as_ref().unwrap();
+            ensure!(browser.selection_paths_limit(2)==[far.to_string_lossy().to_string()],"late scroll changed the actual selection");
+            ensure!(unsafe{view.GetVisibleItem(away-1,false)}.ok()==Some(away),"fixture did not reach the other end of the list");
+            ensure!(browser.focused_selection_visible()==Some(false),"fixture did not scroll away from the selected row");
+        }
+        ensure!(!send(VERIFY_TAG,&far_request),"offscreen selection passed verification");
+        wait_for("late layout lost the reveal",||send(VERIFY_TAG,&far_request))?;
+        println!("Long-list target visible again after a late scroll");
+        ensure!(send(COPYDATA_TAG,&start),"switch after long-list reveal refused");
+        wait_for("initial folder after scroll test",||send(VERIFY_TAG,&start))?;
+        // Close during the delayed-selection grace period, including the race
+        // where the final selection is visible before the worker's next poll.
+        use crate::explorer_forwarder::receiver_close::{CloseReceipt,Disposition};
+        let directory = CloseReceipt::fixture(hwnd, VERIFY_TAG, &open);
+        ensure!(send(COPYDATA_TAG,&open), "directory request refused");
+        wait_for("folder before quick close", || send(VERIFY_TAG,&open))?;
+        let file_receipt = CloseReceipt::fixture(hwnd, VERIFY_TAG, &select);
+        let mismatch = CloseReceipt::fixture(hwnd, VERIFY_TAG, &different);
+        ensure!(send(COPYDATA_TAG,&select), "file request refused");
+        wait_for("selected file before quick close", || send(VERIFY_TAG,&select))?;
+        unsafe { SendMessageW(hwnd,close_prompt::LAST_TAB,Some(WPARAM(0)),None); }
+        ensure!(directory.disposition(true,true,true)==Disposition::Continue, "rejected close was acknowledged");
+        unsafe { SendMessageW(hwnd,WM_CLOSE,None,None); }
+        ensure!(!unsafe{IsWindow(Some(hwnd))}.as_bool() && runner.slot.borrow().is_none(), "fixture window did not close");
+        ensure!(directory.disposition(false,true,true)==Disposition::Finish, "confirmed directory would reappear");
+        ensure!(file_receipt.disposition(false,true,false)==Disposition::Finish, "quick close lost selected file confirmation");
+        ensure!(mismatch.disposition(false,true,false)==Disposition::Restore, "wrong file was acknowledged");
+        ensure!(directory.disposition(false,false,true)==Disposition::Restore, "changed source would be closed");
+        println!("Approved close acknowledged directory and exact selection only");
         Ok(())
     }).join().map_err(|_| anyhow::anyhow!("burst fixture panicked")).and_then(|value| value);
     let until = Instant::now() + Duration::from_secs(3);

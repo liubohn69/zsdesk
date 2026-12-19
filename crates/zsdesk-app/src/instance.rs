@@ -104,6 +104,28 @@ pub fn property(path:&Path)->Vec<u16>{
     let mut h=DefaultHasher::new();path.to_string_lossy().to_lowercase().hash(&mut h);
     format!("Local\\ZSDesk.Profile.{:016x}",h.finish()).encode_utf16().chain(Some(0)).collect()
 }
+/// Fast path for absolute --select requests from launchers such as Listary.
+/// Only an explicit rejection may fall through to normal startup. A timeout
+/// is indeterminate and must never duplicate an already accepted reveal.
+pub fn forward_selection(profile:&Path,file:&Path)->Result<bool>{
+    let Some(folder)=file.parent().filter(|_|file.is_absolute() && file.file_name().is_some())else{return Ok(false);};
+    let Some(bytes)=crate::reveal::encode(folder,&[file.to_owned()])else{return Ok(false);};
+    let key=property(profile);
+    let mut previous=None;
+    while let Ok(hwnd)=unsafe{FindWindowExW(None,previous,w!("ZSDesk.Native.Explorer"),None)}{
+        previous=Some(hwnd);
+        if unsafe{GetPropW(hwnd,PCWSTR(key.as_ptr()))}.0 as usize!=1{continue;}
+        let data=COPYDATASTRUCT{dwData:crate::reveal::COPYDATA_TAG,cbData:bytes.len() as u32,lpData:bytes.as_ptr()as*mut _};
+        let mut reply=0;
+        let sent=unsafe{SendMessageTimeoutW(hwnd,WM_COPYDATA,windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(&data as*const _ as isize),SMTO_ABORTIFHUNG,1000,Some(&mut reply))};
+        if sent.0==0{bail!("文件定位请求未能确认");}
+        if reply!=1{return Ok(false);}
+        let _=request_activation_with_budget(hwnd,150);
+        return Ok(true);
+    }
+    Ok(false)
+}
 pub fn enter(path:&Path,target:Option<&ShellLocation>,selection:Option<&std::ffi::OsStr>)->Result<Option<Instance>>{
     let key=property(path);
     let deadline=Instant::now()+Duration::from_secs(3);

@@ -136,6 +136,14 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
     }
     windows::Win32::Foundation::LRESULT(0)
 }
+fn save_action(label:&str)->bool{
+    ["保存","另存","导出","发布","save","export","publish"].iter().any(|prefix|label.starts_with(prefix))
+}
+#[test]
+fn word_export_stays_in_its_original_dialog(){
+    for label in ["发布(&P)","另存为","导出","Save As","Publish","Export"]{assert!(save_action(&control_label(label)));}
+    for label in ["打开(&O)","Select folder","选择文件夹","Upload",""]{assert!(!save_action(&control_label(label)));}
+}
 impl Watcher{
     fn release(&mut self,token:u64){if let Some(entry)=self.entries.remove(&token){restore(&entry.lease);let _=self.output.try_send(Event::Released(token));}}
     fn clear(&mut self){let tokens:Vec<_>=self.entries.keys().copied().collect();for token in tokens{self.release(token);}self.pending.clear();}
@@ -155,10 +163,16 @@ impl Watcher{
         }
         if self.entries.len() >= 4 { return; }
 
-        let part = parts(window);
-        // The filename and acceptance controls exist before the Shell view loads.
-        let accept = unsafe { GetDlgItem(Some(window), 1) }.ok().and_then(text)
-            .map(|value| control_label(&value)).unwrap_or_default();
+        // Save/export dialogs must stay native. Avoid walking all of Word's
+        // child controls on every tick while it changes the destination.
+        let accept=unsafe{GetDlgItem(Some(window),1)}.ok().and_then(text)
+            .map(|value|control_label(&value)).unwrap_or_default();
+        if save_action(&accept) {
+            self.pending.remove(&key);
+            self.known.insert(key);
+            return;
+        }
+        let part=parts(window);
         let provisional = part.native && (open_label(&accept) || matches!(accept.as_str(), "上传" | "upload")
             || accept.starts_with("选择文件夹") || accept.starts_with("select folder"));
         if !provisional && (part.name.0.is_null() || dialog_kind(window, &part, None).is_none()) { return; }

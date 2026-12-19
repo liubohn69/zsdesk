@@ -167,6 +167,42 @@ impl ExplorerBrowserHost {
     pub fn select_child(&self, name:&std::ffi::OsStr) -> windows::core::Result<()> {
         self.select_children(&[name.to_os_string()])
     }
+    /// Selection can survive a late sort or column resize while the focused
+    /// row scrolls off screen. None means this provider cannot report rows.
+    pub fn focused_selection_visible(&self)->Option<bool>{
+        let shell=unsafe{self.current_view()}.ok()?;
+        let view:IFolderView2=shell.cast().ok()?;
+        let mut index=-1;
+        let status=unsafe{(view.vtable().base__.GetFocusedItem)(view.as_raw(),&mut index)};
+        if status.is_err(){return None;}
+        if status!=HRESULT(0)||index<0{return Some(false);}
+        let pidl=unsafe{view.Item(index)}.ok()?;
+        if pidl.is_null(){return None;}
+        let state=unsafe{view.GetSelectionState(pidl)};
+        unsafe{CoTaskMemFree(Some(pidl.cast()))};
+        if state.ok()?&SVSI_SELECT.0 as u32==0{return Some(false);}
+        // Some DefView versions return E_FAIL at either end of the visible
+        // range. Ask from the other direction before declaring it unknown.
+        let probe=|start:i32,back:bool|{
+            let mut visible=-1;
+            let status=unsafe{(view.vtable().GetVisibleItem)(view.as_raw(),start,back.into(),&mut visible)};
+            (status,visible)
+        };
+        let (forward,next)=probe(index-1,false);
+        if forward==HRESULT(0)&&next==index{return Some(true);}
+        let (back,previous)=probe(index.saturating_add(1),true);
+        if back==HRESULT(0)&&previous==index{return Some(true);}
+        if forward==HRESULT(0)||back==HRESULT(0){return Some(false);}
+        // DirectUI returns E_FAIL when the starting row is not on screen,
+        // including a boundary just outside the viewport. A one-row list
+        // has no neighbours and providers returning E_NOTIMPL remain unknown.
+        let unavailable=windows::Win32::Foundation::E_FAIL;
+        if forward==unavailable && back==unavailable &&
+            unsafe{view.ItemCount(windows::Win32::UI::Shell::SVGIO_ALLVIEW)}.is_ok_and(|n|n>1) {
+            return Some(false);
+        }
+        None
+    }
     /// Start editing the exact newly created item only after it is materialized.
     pub fn rename_child(&self, name:&std::ffi::OsStr) -> windows::core::Result<()> {
         self.select_child(name)?;
@@ -187,6 +223,11 @@ impl ExplorerBrowserHost {
         let mut mode=FOLDERVIEWMODE(0);let mut icon=0;
         unsafe { view.GetViewModeAndIconSize(&mut mode,&mut icon).ok()?; }
         Some((mode.0,icon))
+    }
+    /// Recheck once after the last folder template and saved layout have settled.
+    pub fn settle_column_header(&self) -> windows::core::Result<()> {
+        let folder: IFolderView2 = unsafe { self.current_view()?.cast()? };
+        sync_column_header(&folder)
     }
     pub fn set_view_mode(&self, mode:i32, icon:i32) -> windows::core::Result<()> {
         let view: IFolderView2 = unsafe { self.current_view()?.cast()? };

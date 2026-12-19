@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
@@ -34,6 +34,16 @@ codegen-units = 1
 # ("z" there made a 1M-row name scan about 35% slower).
 [profile.release.package.zsdesk-windows]
 opt-level = "z"
+
+# Prefer small serializers and Win32 bindings without slowing the file scanner.
+[profile.release.package.zsdesk-core]
+opt-level = "z"
+
+[profile.release.package.windows]
+opt-level = "z"
+
+[profile.release.package.serde_json]
+opt-level = "s"
 
 [profile.release.package.zsdesk-ui]
 opt-level = "z"

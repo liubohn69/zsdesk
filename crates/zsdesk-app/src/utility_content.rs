@@ -67,6 +67,12 @@ impl Panel{
             "文件浏览、快速搜索、内容预览与桌面格子。"
         }else{"文件浏览、快速搜索与内容预览。"};
         y=line(zsdesk_core::i18n::text(description),0,y,self.font,primary);
+        let label=zsdesk_core::i18n::text("群反馈 · QQ 群");
+        let offset=text_extent(dc,self.font,label,16384,DT_SINGLELINE).right+self.s(12);
+        let row=y+self.s(12);
+        let split=offset+text_extent(dc,self.font,FEEDBACK_GROUP,16384,DT_SINGLELINE).right>width;
+        y=line(label,0,row,self.font,secondary);
+        y=line(FEEDBACK_GROUP,if split{0}else{offset},if split{y+self.s(2)}else{row},self.font,primary).max(y);
         if !self.status.is_empty(){
             let color=if self.search_error{rgb(p.danger)}else{secondary};
             y=line(&self.status,0,y+self.s(18),self.font,color);

@@ -75,7 +75,12 @@ impl WindowState {
                 let actual:std::collections::HashSet<_>=selected.iter().map(|p|ExplorerBrowserHost::search_path_key(std::path::Path::new(p))).collect();
                 actual.len()==count && request.names.iter().all(|name|actual.contains(&ExplorerBrowserHost::search_path_key(&folder.join(name))))
             });
-            if matches {
+            // DefView can keep a selected item but move the viewport back to
+            // the old tab position as the folder finishes sorting. Re-issue
+            // ENSUREVISIBLE only while this request still owns the input.
+            let offscreen=matches && count==1 && !self.background_pane && self.browser.as_ref()
+                .is_some_and(|b|b.focused_selection_visible()==Some(false));
+            if matches && !offscreen {
                 if request.confirmed_once{return;}
                 request.confirmed_once=true;
                 request.confirm_after=Some(Instant::now()+Duration::from_millis(700));

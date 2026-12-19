@@ -89,6 +89,7 @@ impl Disk {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rule {
+    extended:bool,
     root: PathBuf,
     label: &'static str,
     owners: &'static [&'static str],
@@ -548,7 +549,7 @@ fn inventory(
         }
     }
     let mut sample = sample?;
-    let mut suggested = rule.kind.auto();
+    let mut suggested = rule.kind.auto() && !rule.extended;
     if rule.kind == Filter::Log
         && name(&rule.root) == "_logs"
         && live.is_none_or(|p| p.contains("node.exe"))
@@ -584,7 +585,7 @@ fn inventory(
             Filter::Shaders => "重建时可能短暂卡顿",
             Filter::Setup => "请确认无需离线重装",
             Filter::VsPackage => "请确认安装、更新和修复已结束",
-            Filter::Log => "仅回收过期的下载日志",
+            Filter::Log => "仅回收过期的应用日志",
             Filter::Dump => "确认无需排查崩溃后再选",
             _ => "仅旧网页缓存，保留近期文件",
         }
@@ -646,6 +647,9 @@ pub(super) fn apply_plan(
     let mut last = None;
     let spec = &plan.rule;
     let mut live = None;
+    if spec.extended && !(super::extended_apps(profile)&&Rules::read(profile).is_ok_and(|r|r.user_caches)){
+        return (0,plan.files.len(),Some("扩展应用规则已关闭，请重新扫描".into()),0);
+    }
     // Installation payloads are offered only for a verified temp container.
     // Re-check its signature and inactivity once before the first file.
     if spec.kind == Filter::VsPackage
@@ -955,6 +959,7 @@ fn installer_action(
         return None;
     }
     let rule = Rule {
+        extended:false,
         root: dir.to_owned(),
         label: "旧安装包",
         owners: catalog::INSTALLERS,

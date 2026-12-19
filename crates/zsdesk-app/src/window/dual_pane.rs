@@ -15,6 +15,7 @@ pub(super) struct InactivePane {
     pub(super) browser: Option<ExplorerBrowserHost>,
     browser_source: usize,
     folder_sizes: folder_sizes::FolderSizes,
+    pub(super) media:media_sort::MediaSort,
     view_hwnd: HWND,
     navigation_epoch: u64,
     pending: Option<NavigationRequest>,
@@ -45,7 +46,7 @@ pub(super) struct InactivePane {
 
 impl Default for InactivePane {
     fn default() -> Self {
-        Self { browser:None, browser_source:0, folder_sizes:Default::default(), view_hwnd:HWND::default(), navigation_epoch:0, pending:None,
+        Self { browser:None, browser_source:0, folder_sizes:Default::default(), media:Default::default(), view_hwnd:HWND::default(), navigation_epoch:0, pending:None,
             queued:None, shown_tab:None, closed_tabs:Vec::new(), view_status:ViewStatus::default(),
             view_mode:(0,0), search_panel:Default::default(), search_scope:None, search_result:None,
             browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None, fast_search:None, fast_generation:0, fast_submitted:None,
@@ -144,7 +145,7 @@ impl WindowState {
     fn swap_pane_runtime(&mut self) {
         let other=&mut self.other_pane;
         macro_rules! swap { ($($field:ident),+ $(,)?) => { $(std::mem::swap(&mut self.$field,&mut other.$field);)+ }; }
-        swap!(browser,browser_source,folder_sizes,view_hwnd,navigation_epoch,pending,queued,shown_tab,closed_tabs,view_status,
+        swap!(browser,browser_source,folder_sizes,media,view_hwnd,navigation_epoch,pending,queued,shown_tab,closed_tabs,view_status,
             view_mode,search_panel,search_scope,search_result,browser_role,bin_contents,native_theme_dark,fast_search,fast_generation,
             fast_submitted,fast_found,search_progress,fast_events,fast_reset_pending,fast_clearing,
             fast_restore,wheel_remainder,deferred_selection,open_requests);
@@ -338,6 +339,7 @@ impl WindowState {
         // panes last displayed a query in an identically positioned tab.
         self.search_panel.edit_tab=None;
         self.relayout();self.position_children();
+        self.sync_organizer();
         unsafe{self.update_address();}
         if let Some(tree)=&self.tree {
             if !matches!(self.current_location(),ShellLocation::Search{..}) {

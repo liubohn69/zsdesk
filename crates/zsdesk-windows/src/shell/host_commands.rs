@@ -6,12 +6,16 @@ pub(super) const TAB: u32 = APP_FIRST + 0x0f01;
 pub(super) const WINDOW: u32 = TAB + 1;
 pub(super) const START: u32 = TAB + 2;
 pub(super) const TASKBAR: u32 = TAB + 3;
+const LOCAL_PIN:u32=TAB+4;
+const MARK_COLOR:u32=TAB+5;
 pub(super) fn action(id: u32) -> Option<MenuOutcome> {
     Some(match id {
         TAB => MenuOutcome::NewTabHere,
         WINDOW => MenuOutcome::NewWindowHere,
         START => MenuOutcome::PinInExplorer,
         TASKBAR => MenuOutcome::PinTaskbar,
+        LOCAL_PIN=>MenuOutcome::ToggleFolderPin,
+        MARK_COLOR=>MenuOutcome::MarkColor,
         _ => return None,
     })
 }
@@ -21,6 +25,8 @@ pub(super) fn canonical(id: u32) -> Option<&'static str> {
         WINDOW => "opennewwindow",
         START => "pintostartscreen",
         TASKBAR => "taskbarpin",
+        LOCAL_PIN=>"zsdesk-folder-pin",
+        MARK_COLOR=>"zsdesk-color",
         _ => return None,
     })
 }
@@ -46,7 +52,7 @@ pub(super) fn normalize(
     if menu.background || menu.recycle_bin || menu.recycle_contents || (!folder && !exe) {
         return Ok(());
     }
-    let mut have = [false; 4];
+    let mut have = [false; 6];
     let mut insert = 0;
     let count = unsafe { GetMenuItemCount(Some(menu.hmenu)) }.max(0);
     for i in (0..count).rev() {
@@ -91,6 +97,8 @@ pub(super) fn normalize(
         (WINDOW, "在新窗口中打开", folder),
         (START, "固定到“开始”", folder || exe),
         (TASKBAR, "固定到任务栏…", exe),
+        (LOCAL_PIN,if options.pin_folder==Some(true){"取消置顶文件夹"}else{"置顶文件夹"},folder&&options.pin_folder.is_some()),
+        (MARK_COLOR,"设置颜色标签…",folder&&options.mark_color),
     ]
     .into_iter()
     .enumerate()
@@ -172,12 +180,14 @@ fn native_physical_folder_and_exe_menu_shapes() -> anyhow::Result<()> {
                 ShellMenu::for_items(HWND::default(), &[id.clone()])?
             };
             ctx.populate(true, false)?;
-            ctx.file_manager_commands(is_dir, !is_dir, &Default::default())?;
+            let options=ContextMenuOptions{pin_folder:Some(false),mark_color:true,..Default::default()};
+            ctx.file_manager_commands(is_dir,!is_dir,&options)?;
             let verbs = (0..unsafe { GetMenuItemCount(Some(ctx.hmenu())) })
                 .filter_map(|i| ctx.verb(unsafe { GetMenuItemID(ctx.hmenu(), i) }))
                 .map(|s| s.to_ascii_lowercase())
                 .collect::<Vec<_>>();
             let has = |s: &str| verbs.iter().any(|v| v == s);
+            anyhow::ensure!(has("zsdesk-folder-pin")==is_dir && has("zsdesk-color")==is_dir,"folder marks missing or shown for an exe");
             if is_dir {
                 anyhow::ensure!(
                     has("opennewtab") && has("opennewwindow"),

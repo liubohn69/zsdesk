@@ -115,6 +115,26 @@ impl WindowState {
             && self.pending.is_none() && self.queued.is_none() && self.open_inbox.is_empty()
             && self.open_requests.is_empty() && self.shown_tab == Some(self.session.active_tab().id)
     }
+    // Use the same exact destination check for normal verification and for
+    // an accepted close that arrives before the next forwarding poll.
+    pub(super) fn confirms_forwarded_open(&self, tag:usize, bytes:&[u8])->bool {
+        if !self.can_confirm_forwarded_open(){return false;}
+        match (tag,self.current_location()) {
+            (crate::reveal::VERIFY_THIS_PC,ShellLocation::ThisPc)=>bytes.is_empty(),
+            (crate::reveal::VERIFY_RECYCLE_BIN,ShellLocation::Shell{parsing_name,..})=>
+                bytes.is_empty()&&zsdesk_windows::shell::is_recycle_bin_name(parsing_name),
+            (crate::reveal::VERIFY_TAG,location)=>{
+                let Some((folder,names))=crate::reveal::decode(bytes)else{return false;};
+                if !location.as_path().is_some_and(|path|crate::explorer_forwarder::same_path(path,&folder)){return false;}
+                if names.is_empty(){return true;}
+                let selected=self.browser.as_ref().map(|browser|browser.selection_paths_limit(names.len() as u32+1)).unwrap_or_default();
+                selected.len()==names.len()&&names.iter().all(|name|selected.iter().any(|path|
+                    crate::explorer_forwarder::same_path(std::path::Path::new(path),&folder.join(name))))
+                    && (names.len()!=1 || self.browser.as_ref().is_some_and(|b|b.focused_selection_visible()!=Some(false)))
+            }
+            _=>false,
+        }
+    }
     fn enqueue_open(&mut self, request: crate::instance::OpenRequest, notify: impl FnOnce() -> bool) -> bool {
         let waiting = self.open_inbox.len() + self.open_requests.len() + self.other_pane.open_requests.len();
         if self.destroyed || self.session_ending || self.picker.is_some() { return false; }
@@ -188,6 +208,7 @@ impl WindowState {
     pub(super) unsafe fn request_navigation(&mut self,request:NavigationRequest) {
         if !self.background_pane{let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};}
         self.selected_color=None;
+        self.media.cancel();
         if self.folder_filter.as_ref().is_some_and(|f|f.source==self.browser_source){self.folder_filter=None;}
         self.deferred_selection=None;
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
@@ -214,7 +235,10 @@ impl WindowState {
         self.cancel_fast_search();
         let global=matches!(&target,ShellLocation::Search{..});
         let recycle=matches!(&target,ShellLocation::Shell{parsing_name,..} if zsdesk_windows::shell::is_recycle_bin_name(parsing_name));
-        if (global && self.browser_role==BrowserRole::Ordinary) || (self.browser_role==BrowserRole::RecycleBin && !recycle){
+        // Reuse the themed container for ordinary navigation out of the bin.
+        // DefView replaces its contents. A new visible ExplorerBrowser would
+        // paint its default white surface before the dark palette is installed.
+        if global && matches!(self.browser_role,BrowserRole::Ordinary|BrowserRole::RecycleBin){
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法创建搜索结果视图：{error}", error=error));unsafe{self.navigation_failed();}return;}
         }
         if let Some(browser) = &self.browser { browser.use_list_renderer(size_units::needs_list(&self.session.ui)); }
@@ -248,7 +272,8 @@ impl WindowState {
         }
     }
     unsafe fn navigate_active(&mut self,location:ShellLocation,from_tree:bool) {
-        unsafe {self.capture_active();}
+        // Navigation within this tab drops the old view state. Capturing
+        // hundreds of selected PIDLs just to discard them stalls Enter/Up.
         let mut tab=self.session.active_tab().clone();
         let replacing_pending_search=self.pending.as_ref().is_some_and(|p|matches!(p.tab.current(),ShellLocation::Search{..}));
         if tab.navigate(location)||replacing_pending_search {unsafe {self.request_navigation(NavigationRequest{from_tree,..NavigationRequest::new(tab)});}}
@@ -340,7 +365,13 @@ impl WindowState {
                         self.apply_default_columns(index);
                     }
                     if let (Some(browser),Some(view))=(&self.browser,&self.session.tabs[index].view) {
-                        unsafe {browser.restore_view(view);}
+                        if names.is_empty() {
+                            unsafe {browser.restore_view(view);}
+                        } else if let Ok(shell)=unsafe{browser.current_view()} {
+                            // A reveal owns the selection and scroll position. Replaying
+                            // an old tab's PIDLs can scroll away after enumeration.
+                            zsdesk_windows::shell::restore_view_layout(&shell,view);
+                        }
                     }
                     self.defer_selection(names,false);
                 }
@@ -363,7 +394,13 @@ impl WindowState {
             }
         }
         if !self.background_pane && self.queued.is_none() { self.restore_folder_layout(); }
-        if self.queued.is_none(){ self.schedule_name_fit(); }
+        if self.queued.is_none(){
+            // Picture templates can switch to icon view after OnNavigationComplete.
+            // Coalesce rapid navigation and only revisit the final layout.
+            unsafe{SetTimer(Some(self.hwnd),TIMER_SHELL_HEADER,160,None);}
+            self.schedule_name_fit();
+            self.sync_organizer();
+        }
         unsafe {self.rebuild_tabs();}
         if self.queued.is_none() {
             let current=self.current_location().clone();
@@ -376,7 +413,7 @@ impl WindowState {
                     // In Office pickers the left row is the starting location. Browsing
                     // below it must not synchronously expand or steal focus from DefView.
                     unsafe {tree.adopt_location(&current);}
-                } else if changed_tab || unsafe{SetTimer(Some(self.hwnd),TIMER_NAV_TREE,100,None)}==0 {
+                } else if unsafe{SetTimer(Some(self.hwnd),TIMER_NAV_TREE,if changed_tab{50}else{125},None)}==0 {
                     unsafe {tree.select_location_with_policy(&current,self.navigation_auto_expand());}
                 }
             }}
@@ -482,7 +519,6 @@ impl WindowState {
     }
     pub(super) unsafe fn travel(&mut self,back:bool) {
         if self.pending.is_some(){return;}
-        unsafe {self.capture_active();}
         let mut tab=self.session.active_tab().clone();
         if (if back {tab.go_back()} else {tab.go_forward()}).is_some() {
             tab.view=None;unsafe {self.request_navigation(NavigationRequest::new(tab));}

@@ -205,6 +205,9 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
         if Instant::now()>=deadline{bail!("ZSDesk 正在完成窗口切换，请稍后重试");}
         thread::sleep(Duration::from_millis(25));
     };
+    // A secondary launcher (including Listary) forwards before reading a
+    // potentially large session. The actual profile owner initializes it once.
+    crate::language::initialize_profile(&profile);
     // COM's first STA must outlive the other STAs. The host pumps messages
     // until every component has released its Shell/Office interfaces.
     unsafe{windows::Win32::System::Ole::OleInitialize(None)}?;let _apartment=Apartment;

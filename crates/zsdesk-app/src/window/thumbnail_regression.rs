@@ -44,11 +44,28 @@ fn fixtures(factory:&IWICImagingFactory,path:&Path)->Result<()>{
     Ok(())
 }
 fn capture(shell:&IShellView)->Result<(u32,u32,Vec<u8>)>{
-    let window=unsafe{shell.GetWindow()}?;let mut rect=RECT::default();unsafe{GetClientRect(window,&mut rect)}?;
+    let window=unsafe{shell.GetWindow()}?;
+    // Classic Shell views host a separate native list. Print its own client
+    // surface because the parent can legitimately print only the background.
+    let list=size_units::find_list(window);
+    let mut rect=RECT::default();unsafe{GetClientRect(list.unwrap_or(window),&mut rect)}?;
     ensure!(rect.right>100&&rect.bottom>100&&i64::from(rect.right)*i64::from(rect.bottom)<4_000_000,"invalid capture dimensions");
     let surface=Surface::new(rect.right,rect.bottom).context("capture surface")?;
     let pixels=unsafe{std::slice::from_raw_parts_mut(surface.bits,(rect.right*rect.bottom*4)as usize)};pixels.fill(127);
-    ensure!(unsafe{PrintWindow(window,surface.dc,2)}!=0,"PrintWindow failed");
+    if let Some(list)=list {
+        // DefView suspends painting while it repopulates the classic list.
+        let deadline=Instant::now()+Duration::from_secs(3);
+        loop {
+            pixels.fill(127);
+            unsafe{
+                SendMessageW(list,WM_PRINT,Some(WPARAM(surface.dc.0 as usize)),Some(LPARAM((PRF_CLIENT|PRF_ERASEBKGND|PRF_CHILDREN) as isize)));
+                let _=windows::Win32::Graphics::Gdi::GdiFlush();
+            }
+            if pixels.chunks_exact(4).any(|p|p[..3]!=pixels[..3]){break;}
+            ensure!(Instant::now()<deadline,"native list did not resume painting");
+            pump(40);
+        }
+    }else{ensure!(unsafe{PrintWindow(window,surface.dc,2)}!=0,"PrintWindow failed");}
     for pixel in pixels.chunks_exact_mut(4){pixel[3]=255;}
     Ok((rect.right as u32,rect.bottom as u32,pixels.to_vec()))
 }
@@ -72,11 +89,16 @@ fn black_components(pixels:&[u8],width:usize,height:usize,icon:usize)->Vec<[usiz
         if count>=icon*icon/8&&right-left+1>=icon/3&&bottom-top+1>=icon/3{result.push([count,left,top,right,bottom]);}
     }result
 }
-fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i32)->Result<serde_json::Value>{
+fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i32,marked:bool)->Result<serde_json::Value>{
     use zsdesk_core::model::explorer::{ColorScheme,BackdropStyle};
     let mut session=storage::default_session();session.tabs=vec![ExplorerTab::new(1,ShellLocation::Path(folder.into()))];session.next_id=2;
     session.ui.appearance.color_scheme=if dark{ColorScheme::Dark}else{ColorScheme::Light};session.ui.appearance.backdrop=BackdropStyle::Solid;
-    let slot=Box::new(RefCell::new(Some(WindowState::new(session,output.join(format!("profile-{dark}-{icon}/explorer-session.json")),None,false))));
+    if marked {
+        session.ui.folder_color_marks=true;
+        session.ui.file_colors.insert(folder.join("03-folder-cyan"),5);
+        session.ui.file_colors.insert(folder.join("04-folder-green"),4);
+    }
+    let slot=Box::new(RefCell::new(Some(WindowState::new(session,output.join(format!("profile-{dark}-{icon}-{marked}/explorer-session.json")),None,false))));
     let instance=HINSTANCE(unsafe{GetModuleHandleW(None)}?.0);let class=windows::core::w!("ZSDesk.Native.ThumbnailRegression");
     unsafe{RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(window_proc),lpszClassName:class,..Default::default()});}
     let screen_right=unsafe{GetSystemMetrics(SM_XVIRTUALSCREEN)+GetSystemMetrics(SM_CXVIRTUALSCREEN)};
@@ -89,22 +111,29 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
         ensure!(Instant::now()<deadline,"native thumbnail navigation timed out");}
     ensure!(slot.borrow().as_ref().unwrap().dark==dark,"run this regression with --features themed");
     let current=||->Result<IShellView>{Ok(unsafe{slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().current_view()}?)};
+    pump(300); // allow the Shell folder template and the final header sync to run
     let initial:IFolderView2=current()?.cast()?;let mut initial_mode=windows::Win32::UI::Shell::FOLDERVIEWMODE(0);let mut initial_icon=0;
     unsafe{initial.GetViewModeAndIconSize(&mut initial_mode,&mut initial_icon)}?;
     let initial_flags=unsafe{initial.GetCurrentFolderFlags()}?;
-    ensure!(initial_flags&FWF_NOHEADERINALLVIEWS.0 as u32!=0&&(initial_flags&FWF_NOCOLUMNHEADER.0 as u32!=0)==(initial_mode!=FVM_DETAILS),"completed navigation did not apply header policy");
+    ensure!(initial_flags&FWF_NOHEADERINALLVIEWS.0 as u32!=0&&(initial_flags&FWF_NOCOLUMNHEADER.0 as u32!=0)==(initial_mode!=FVM_DETAILS),"completed navigation did not apply header policy, mode={} flags={:#x}",initial_mode.0,initial_flags);
     drop(initial);
     {slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_checkboxes(true)?;}
     let set_mode=|mode:i32,size:i32|->Result<u32>{
         {slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_view_mode(mode,size)?;}
         pump(120);let view:IFolderView2=current()?.cast()?;let flags=unsafe{view.GetCurrentFolderFlags()}?;
-        ensure!(flags&FWF_NOHEADERINALLVIEWS.0 as u32!=0&&(flags&FWF_NOCOLUMNHEADER.0 as u32!=0)==(mode!=FVM_DETAILS.0),"mode {mode} has incorrect column header flags");
+        ensure!(flags&FWF_NOHEADERINALLVIEWS.0 as u32!=0&&(flags&FWF_NOCOLUMNHEADER.0 as u32!=0)==(mode!=FVM_DETAILS.0),"mode {mode} has incorrect column header flags {flags:#x}");
         ensure!(flags&FWF_CHECKSELECT.0 as u32!=0,"header policy changed unrelated checkbox flags");Ok(flags)
     };
     let icon_flags=set_mode(FVM_ICON.0,icon)?;
     let detail_flags=set_mode(FVM_DETAILS.0,16)?;
     let(details_width,details_height,details_pixels)=capture(&current()?)?;
     let details_image=output.join(format!("{}-{icon}-details.png",if dark{"dark"}else{"light"}));png(factory,&details_image,details_width,details_height,&details_pixels)?;
+    if marked {
+        let purple=details_pixels.chunks_exact(4).filter(|p| {
+            p[0].abs_diff(185)<18 && p[1].abs_diff(84)<18 && p[2].abs_diff(151)<18
+        }).count();
+        ensure!(purple>5,"folder color marker did not render in purple: {purple} pixels");
+    }
     set_mode(FVM_ICON.0,icon)?;
     {slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_checkboxes(false)?;}
     let shell=current()?;let view:IFolderView2=shell.cast()?;
@@ -140,7 +169,14 @@ fn native_large_icons_render_light_dark_without_black_placeholders()->Result<()>
     let foreground=unsafe{GetForegroundWindow()};unsafe{OleInitialize(None)}?;let _apartment=Apartment;let _scheme=Scheme;
     let factory:IWICImagingFactory=unsafe{CoCreateInstance(&CLSID_WICImagingFactory,None,CLSCTX_INPROC_SERVER)}?;
     let folder=output.join("fixtures");fixtures(&factory,&folder)?;let mut frames=Vec::new();
-    let result=(||->Result<()>{for dark in [false,true]{for icon in [128,256]{frames.push(frame(&factory,&output,&folder,dark,icon)?);}}Ok(())})();
+    let result=(||->Result<()>{
+        for dark in [false,true]{
+            for icon in [128,256]{frames.push(frame(&factory,&output,&folder,dark,icon,false)?);}
+            let marked=output.join("marked");fs::create_dir_all(&marked)?;
+            frames.push(frame(&factory,&marked,&folder,dark,128,true)?);
+        }
+        Ok(())
+    })();
     let current=unsafe{GetForegroundWindow()};let mut foreground_pid=0;unsafe{GetWindowThreadProcessId(current,Some(&mut foreground_pid));}
     let isolated=foreground_pid!=std::process::id();
     let report=serde_json::json!({"state":if result.is_ok()&&isolated{"passed"}else{"failed"},"frames":frames,

@@ -481,12 +481,17 @@ impl State {
         self.set_checkbox(i, if eligible(&self.rows[i]) { 0x1000 } else { 0 });
     }
     fn selection_changed(&self) {
+        self.show_row_detail();
+        self.actions();
+    }
+    // Scrolling changes the visible detail, never the checked set. Counting
+    // every checkbox here made dragging the thumb O(rows) per message.
+    fn show_row_detail(&self) {
         if self.board.panel() {
             return;
         }
         let Some(row) = self.selection() else {
             set(self.detail, "");
-            self.actions();
             return;
         };
         let message = if let Some(r) = &row.review {
@@ -524,7 +529,17 @@ impl State {
             )
         };
         set(self.detail, &message);
-        self.actions();
+    }
+    fn sync_visible_detail(&mut self){
+        let current=self.visible_index();
+        if current==self.last_visible{return;}
+        self.last_visible=current;
+        self.show_row_detail();
+        let selected=current.and_then(|i|self.rows.get(i));
+        let detail=matches!(self.board.page,Page::Files(_)|Page::Issues);
+        let can_locate=detail||!self.batch;
+        visible(self.location,can_locate&&selected.is_some_and(|row|!detail||row.advice!="不自动清空"));
+        visible(self.other,can_locate&&selected.is_some_and(|row|row.review.as_ref().is_some_and(|r|r.other.is_some())));
     }
     fn change_folder(&mut self, p: PathBuf) {
         if self.job.is_some() {
@@ -1100,11 +1115,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 if state.results && !state.board.panel() && state.job.is_none() {
-                    let visible = state.visible_index();
-                    if state.last_visible != visible {
-                        state.last_visible = visible;
-                        state.selection_changed();
-                    }
+                    state.sync_visible_detail();
                 }
                 return LRESULT(0);
             }
@@ -1162,8 +1173,24 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     FIRST..=LAST if !state.batch => state.switch_drive(wp.0 & 0xffff),
                     SWITCH if !state.batch => state.choose_drive(),
                     RULES => {
-                        if let Err(e) = state.decision("清理规则", controls::RULE_TEXT, false) {
-                            set(state.notice, &e.to_string());
+                        let on=scan::extended_apps(&state.profile);
+                        let items=vec![
+                            zsdesk_ui::menus::entry(tr("扩展应用缓存和旧日志"),"extra",state.job.is_none()&&!state.batch,on),
+                            zsdesk_ui::menus::item(tr("查看清理规则…"),"help")
+                        ];
+                        let mut rect=RECT::default();
+                        let _=unsafe{GetWindowRect(state.rules_button,&mut rect)};
+                        let anchor=crate::flyout_menu::MenuAnchor::Below(crate::flyout_menu::MenuBounds::new(rect.left,rect.top,rect.right,rect.bottom));
+                        match crate::flyout_menu::show(hwnd,&zsdesk_ui::menus::menu(items),anchor,state.visual.palette.get().mode==zsdesk_ui::theme::Mode::Dark).as_deref(){
+                            Some("extra") if state.job.is_none()&&!state.batch=>{
+                                let path=state.profile.with_file_name("cleanup-extended-apps.json");
+                                match crate::storage::write_atomic(&path,if on{b"false"}else{b"true"}){
+                                    Ok(())=>set(state.notice,tr("规则已更新，重新扫描后生效")),
+                                    Err(e)=>set(state.notice,&e.to_string()),
+                                }
+                            }
+                            Some("help")=>if let Err(e)=state.decision("清理规则",controls::RULE_TEXT,false){set(state.notice,&e.to_string());},
+                            _=>{}
                         }
                     }
                     EARLY
@@ -1242,12 +1269,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                                 return LRESULT(1);
                             }
                         }
-                        LVN_BEGINSCROLL => {
-                            set(state.detail, "");
-                            visible(state.location, false);
-                            visible(state.other, false);
+                        LVN_ENDSCROLL => state.sync_visible_detail(),
+                        LVN_ITEMCHANGED => {
+                            let change=unsafe{&*(lp.0 as *const NMLISTVIEW)};
+                            if change.uOldState&0xf000 != change.uNewState&0xf000 {
+                                state.selection_changed();
+                            }else if (change.uOldState^change.uNewState)&LVIS_SELECTED.0!=0{
+                                state.sync_visible_detail();
+                            }
                         }
-                        LVN_ENDSCROLL | LVN_ITEMCHANGED => state.selection_changed(),
                         NM_DBLCLK => {
                             let i = unsafe { (*(lp.0 as *const NMITEMACTIVATE)).iItem };
                             if i >= 0 {

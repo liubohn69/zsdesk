@@ -175,7 +175,8 @@ impl WindowState {
             Hit::Search if self.search_panel.open => self.layout.search,
             Hit::SearchPanel(_) => self.layout.search,
             Hit::Back | Hit::Forward | Hit::Up | Hit::Refresh | Hit::ToggleCommandBar | Hit::Address | Hit::Search => self.layout.nav_row,
-            Hit::Command(_) => self.layout.command_row,
+            Hit::Command(_) | Hit::QuickSort(_) => self.layout.command_row,
+            Hit::PinnedFolder(_) => self.organizer.bar,
             Hit::BookmarkOverflow if self.layout.bookmarks_row.is_empty()=>self.layout.nav_row,
             Hit::BookmarkOverflow=>self.layout.bookmarks_row,
             Hit::Bookmark(_) | Hit::BookmarksBar => self.layout.bookmarks_row,
@@ -228,8 +229,10 @@ impl WindowState {
             }
             Hit::Command(CommandId::Custom(index)) => (self.custom_command_tooltip(index as usize), self.layout.command_rect(CommandId::Custom(index)).unwrap_or_default()),
             Hit::Command(id) => (id.tooltip().into(), self.layout.command_rect(id).unwrap_or_default()),
+            Hit::QuickSort(i)=>self.organizer.sort_hint(i),
+            Hit::PinnedFolder(i)=>self.organizer.pin_hint(i),
             Hit::BookmarkOverflow=>(zsdesk_core::i18n::text("Ctrl+D 收藏当前目录，也可拖入文件夹").into(),self.layout.bookmark_overflow),
-            Hit::Bookmark(i) => (self.bookmark_index(i).and_then(|index|self.session.bookmarks.get(index)).map(|b|if b.is_folder{if self.session.ui.bookmark_display==zsdesk_core::model::explorer::BookmarkDisplay::Categories{b.display_name.clone()}else{zsdesk_core::tr_format!("{}：点击展开或折叠，拖入项目可分类", b.display_name)}}else{b.target.address()}).unwrap_or_default(), self.layout.bookmarks.get(i).copied().unwrap_or_default()),
+            Hit::Bookmark(i) => (self.bookmark_index(i).and_then(|index|self.session.bookmarks.get(index)).map(|b|if b.is_folder{b.display_name.clone()}else if b.target.as_path().is_some(){format!("{}\n{}",b.target.address(),zsdesk_core::i18n::text("点击图标查看子文件夹，点击名称直接打开"))}else{b.target.address()}).unwrap_or_default(), self.layout.bookmarks.get(i).copied().unwrap_or_default()),
             Hit::StatusDetails => (zsdesk_core::i18n::text("在窗口中显示每一项的相关信息 (Ctrl+Shift+6)").into(), self.layout.status_details),
             Hit::StatusTiles => (zsdesk_core::i18n::text("使用大缩略图显示项 (Ctrl+Shift+2)").into(), self.layout.status_tiles),
             Hit::StatusColumns => (zsdesk_core::i18n::text("多栏显示（父文件夹、当前文件夹、预览）").into(),self.layout.status_columns),
@@ -404,7 +407,9 @@ impl WindowState {
             Hit::SearchPanel(action) => unsafe { self.search_panel_action(action) },
             Hit::Address => if let Some(part) = self.crumb_at(p.x, p.y) { unsafe { self.crumb_click(part, ctrl); } },
             Hit::Command(id) => unsafe { self.command(id) },
-            Hit::Bookmark(i) => unsafe { self.open_bookmark(i, ctrl) },
+            Hit::QuickSort(i)=>self.quick_sort(i),
+            Hit::PinnedFolder(i)=>self.pin_click(i,false),
+            Hit::Bookmark(i) => unsafe { self.click_bookmark(i,p,ctrl) },
             Hit::BookmarkOverflow => unsafe { self.bookmarks_overflow() },
             Hit::StatusDetails => self.set_view(menus::view_choice("details")),
             Hit::StatusTiles => self.set_view(menus::view_choice("large")),
@@ -477,6 +482,7 @@ impl WindowState {
             Hit::Bookmark(i) => unsafe { self.bookmark_menu(i) },
             Hit::BookmarksBar | Hit::BookmarkOverflow => unsafe { self.bookmarks_bar_menu() },
             Hit::Command(id) => self.command_bar_menu(id),
+            Hit::PinnedFolder(i)=>self.pin_click(i,true),
             Hit::Address => {
                 let target = match self.crumb_at(p.x, p.y) { Some(CrumbPart::Crumb(i)) => self.crumbs[i].location.clone(), _ => self.current_location().clone() };
                 let spec = menus::menu(vec![
@@ -705,6 +711,7 @@ impl WindowState {
     }
 
     unsafe fn sort_menu(&mut self) {
+        self.media.sync_order(self.browser.as_ref());
         let to_key = |c: Column| match c { Column::Name => SortKey::Name, Column::Modified => SortKey::Modified, Column::Type => SortKey::Type, Column::Size => SortKey::Size, Column::Created => SortKey::Created };
         let to_column = |k: SortKey| match k { SortKey::Name => Column::Name, SortKey::Modified => Column::Modified, SortKey::Type => Column::Type, SortKey::Size => Column::Size, SortKey::Created => Column::Created };
         let Some(browser) = &self.browser else { return };
@@ -712,6 +719,13 @@ impl WindowState {
         let group = browser.group().map(to_key);
         let anchor = self.layout.command_rect(CommandId::Sort);
         let mut spec=menus::sort_menu(current.map(|(c, a)| (to_key(c), a)), group);
+        if let Some(asc)=self.media.ascending() {
+            for item in &mut spec.items {
+                if let MenuItemSpec::Command{checked,command:menus::UiCommand::Custom{id,..},..}=item {
+                    *checked=if asc{id=="sort-asc"}else{id=="sort-desc"};
+                }
+            }
+        }
         spec.items.push(MenuItemSpec::Separator);
         let ordinary=self.current_location().as_path().is_some()&&self.pending.is_none();
         let saved_view = self.session.ui.saved_view_preset.clone();
@@ -720,7 +734,18 @@ impl WindowState {
         spec.items.push(menus::entry(zsdesk_core::i18n::text("设计目录（类型分组、修改日期降序、大图标）"), "design-view", ordinary, false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("计算并按总大小排序"),"folder-size-sort",ordinary,false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("文件夹大小概览…"),"folder-size-ranking",ordinary,false));
+        if self.session.ui.media_resolution && ordinary {
+            spec.items.insert(5,menus::entry(zsdesk_core::i18n::text("分辨率"),"sort-resolution",true,self.media.enabled()));
+        }
         let choice = popup(self.hwnd, &spec, anchor);
+        if matches!(choice.as_deref(),Some("sort-resolution")) ||
+            (self.media.enabled() && matches!(choice.as_deref(),Some("sort-asc"|"sort-desc"))) {
+            let asc=match choice.as_deref(){Some("sort-asc")=>true,Some("sort-desc")=>false,_=>!self.media.ascending().unwrap_or(false)};
+            self.sort_media(asc);return;
+        }
+        if choice.as_deref().is_some_and(|id|id.starts_with("sort-")||matches!(id,"design-view"|"apply-view-preset"|"folder-size-sort")){
+            self.media.cancel();
+        }
         if choice.as_deref() == Some("save-view-preset") {
             let layout = self.browser.as_ref().and_then(|b|unsafe { b.current_view() }.ok())
                 .and_then(|view|zsdesk_windows::shell::capture_view_layout(&view));
@@ -775,6 +800,7 @@ impl WindowState {
             self.save();
         }
         self.shell_result(Some(result));
+        self.refresh_sort_buttons();
     }
 
     unsafe fn more_menu(&mut self) {
@@ -1116,6 +1142,11 @@ impl WindowState {
     }
     pub(super) fn sync_tree_input(&mut self, ui: &zsdesk_core::model::explorer::ExplorerUi) {
         self.sync_size_unit(ui.file_size_unit);
+        let refresh=self.session.ui.folder_color_marks!=ui.folder_color_marks;
+        let changed=refresh||self.session.ui.folder_pin_bar!=ui.folder_pin_bar
+            ||self.session.ui.quick_sort_bar!=ui.quick_sort_bar||self.session.ui.media_resolution!=ui.media_resolution
+            ||self.session.ui.pinned_folders!=ui.pinned_folders||self.session.ui.file_colors!=ui.file_colors
+            ||self.session.ui.hide_file_colors!=ui.hide_file_colors;
         let old = &mut self.session.ui;
         let rebuild = old.navigation_show_network != ui.navigation_show_network
             || old.navigation_show_recycle_bin != ui.navigation_show_recycle_bin
@@ -1134,10 +1165,19 @@ impl WindowState {
         old.fast_move=ui.fast_move;
         old.fast_delete=ui.fast_delete;
         old.auto_name_width=ui.auto_name_width;
+        old.quick_sort_bar=ui.quick_sort_bar;
+        old.media_resolution=ui.media_resolution;
+        old.folder_pin_bar=ui.folder_pin_bar;
+        old.folder_color_marks=ui.folder_color_marks;
+        old.hide_file_colors=ui.hide_file_colors;
+        old.file_colors.clone_from(&ui.file_colors);
+        old.pinned_folders.clone_from(&ui.pinned_folders);
         zsdesk_windows::shell::file_transfer::configure_fast_operations(ui.fast_move,ui.fast_delete);
         old.navigation_spacing = ui.navigation_spacing;
         old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
+        if refresh {self.native_theme_dark=None;self.other_pane.native_theme_dark=None;self.rebuild_color_scheme_views();}
+        if changed {self.sync_organizer();self.relayout();self.position_children();self.invalidate();}
         if rebuild { self.rebuild_navigation_tree(); }
         else if expand && self.pending.is_none() && !matches!(self.current_location(), ShellLocation::Search{..}) {
             if let Some(tree) = &self.tree {
@@ -1149,7 +1189,8 @@ impl WindowState {
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
             "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|
-            "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-move"|"fast-delete")
+            "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-move"|"fast-delete"|
+            "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks")
             || id.starts_with("navigation-this-pc-") || id.starts_with("navigation-spacing-")
             || id.starts_with("navigation-style-") || id.starts_with("open-in-tab-") || id == "open-folders-new-tab" {
             let system_expand = self.navigation_auto_expand();
@@ -1212,10 +1253,14 @@ impl WindowState {
             }
             return;
         }
-        if id.starts_with("bookmarks-display-")||id.starts_with("navigation-divider-")||id.starts_with("interface-text-"){
-            match storage::update_shared_ui(&self.config_path,|ui|{menus::apply_interface_setting(ui,id);(ui.bookmark_display,ui.navigation_divider,ui.interface_text_percent)}){
-                Ok((display,divider,percent))=>{
-                    unsafe{self.commit_bookmark_rename();}self.session.ui.bookmark_display=display;self.session.ui.navigation_divider=divider;
+        if id.starts_with("navigation-divider-")||id.starts_with("interface-text-"){
+            match storage::update_shared_ui(&self.config_path,|ui|{
+                menus::apply_interface_setting(ui,id);
+                (ui.navigation_divider,ui.interface_text_percent)
+            }){
+                Ok((divider,percent))=>{
+                    unsafe{self.commit_bookmark_rename();}
+                    self.session.ui.navigation_divider=divider;
                     if self.session.ui.interface_text_percent!=percent{self.set_text_percent(percent);}
                     self.measure_bookmarks();unsafe{self.resize();}self.invalidate();self.publish_input_preferences();
                 },
@@ -1415,7 +1460,7 @@ pub(super) fn popup(owner: HWND, spec: &MenuSpec, anchor: Option<LayoutRect>) ->
     crate::flyout_menu::show(owner, spec, screen_anchor(owner, anchor), zsdesk_windows::theme::menus_dark())
 }
 
-fn screen_anchor(owner: HWND, anchor: Option<LayoutRect>) -> crate::flyout_menu::MenuAnchor {
+pub(super) fn screen_anchor(owner: HWND, anchor: Option<LayoutRect>) -> crate::flyout_menu::MenuAnchor {
     use crate::flyout_menu::{MenuAnchor, MenuBounds};
     match anchor {
         Some(r) => {

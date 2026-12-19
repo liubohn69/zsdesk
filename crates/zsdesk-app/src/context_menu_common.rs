@@ -39,6 +39,13 @@ pub(super) fn specification(request: &Request) -> MenuSpec {
             spec.items.insert(at,menus::item(zsdesk_core::i18n::text(label),verb));at+=1;
         }
     }
+    if folder && request.options.pin_folder.is_some() {
+        let label=if request.options.pin_folder==Some(true){"取消置顶文件夹"}else{"置顶文件夹"};
+        spec.items.insert(at,menus::item(zsdesk_core::i18n::text(label),"zsdesk-folder-pin"));at+=1;
+    }
+    if folder && request.options.mark_color{
+        spec.items.insert(at,menus::item(zsdesk_core::i18n::text("设置颜色标签…"),"zsdesk-color"));
+    }
     if result_location(request) {
         let index = usize::from(matches!(spec.items.first(),
             Some(MenuItemSpec::Command { command: menus::UiCommand::Custom { id, .. }, .. }) if id == "open"));
@@ -79,6 +86,8 @@ pub(super) fn outcome(id: &str) -> Option<MenuOutcome> {
         "opennewwindow"=>MenuOutcome::NewWindowHere,
         "pintostartscreen"=>MenuOutcome::PinInExplorer,
         "taskbarpin"=>MenuOutcome::PinTaskbar,
+        "zsdesk-folder-pin"=>MenuOutcome::ToggleFolderPin,
+        "zsdesk-color"=>MenuOutcome::MarkColor,
         "reveal-result" => MenuOutcome::RevealResult,
         "cut" => MenuOutcome::Cut,
         "copy" => MenuOutcome::Copy,

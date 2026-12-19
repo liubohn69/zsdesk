@@ -226,11 +226,29 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
     // and before any command is authorized. Frozen targets alone are not proof
     // that the visible selection still agrees with the command.
     let folder=file_transfer::folder_path(view).ok();
-    let options=if let Some((_,options))=&captured{options.clone()}else{
+    let mut options=if let Some((_,options))=&captured{options.clone()}else{
         let pointer=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
         let profile=if pointer.is_null(){None}else{unsafe{&*pointer}.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|state.config_path.clone()))};
         profile.as_deref().and_then(crate::context_preferences::current).map(|settings|crate::context_preferences::native(&settings)).unwrap_or_else(menu::context_menu_options)
     };
+    if !new && !catalog && pidls.len()==1 {
+        let ptr=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
+        if !ptr.is_null(){
+            if let Ok(slot)=unsafe{&*ptr}.try_borrow(){
+                if let Some(state)=slot.as_ref().filter(|s|s.picker.is_none()){
+                    let ui=&state.session.ui;
+                    options.mark_color=ui.folder_color_marks;
+                    if ui.folder_pin_bar {
+                        if let Ok(paths)=file_transfer::paths_from_pidls(&pidls){
+                            if let [path]=paths.as_slice(){
+                                options.pin_folder=Some(ui.pinned_folders.iter().any(|p|crate::explorer_forwarder::same_path(p,path)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut mode=if catalog{WorkerMode::CatalogSelection}else{WorkerMode::More};
     let targets=if pidls.is_empty(){mode=if new{WorkerMode::New}else if catalog{WorkerMode::CatalogBackground}else{WorkerMode::Background};background.clone().into_iter().collect()}else{pidls.clone()};
     let layout=if pidls.is_empty(){zsdesk_windows::shell::capture_background_layout(view)}else{None};
@@ -307,7 +325,7 @@ pub(super) fn poll(owner:HWND){
     let created=session.client.take_created();
     let catalog=session.client.take_catalog();
     let created_any=!created.is_empty();
-    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
+    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
         same_selection(&session.view,&session.pidls,&session.folder,&session.background,session.input.as_ref())
             &&current(owner,generation)&&live_source(owner,window,identity)
     }else{true};
@@ -351,6 +369,11 @@ pub(super) fn poll(owner:HWND){
             // The owning view receives IFileOperation's exact destination and
             // can select it even after the isolated menu process has exited.
             super::pane_input::post(owner, identity, super::pane_input::Intent::Action(Command::NewFolder.id() as usize));
+        }
+        Some(Ok(action @ (MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor))) if valid=>{
+            if let Some(path)=selected_paste_destination(&session.pidls){
+                super::pane_input::post(owner,identity,super::pane_input::Intent::MarkFolder(path,action==MenuOutcome::ToggleFolderPin));
+            }
         }
         Some(Ok(action @ (MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere))) if valid&&session.pidls.len()==1=>{
             if let Some(path)=selected_paste_destination(&session.pidls){

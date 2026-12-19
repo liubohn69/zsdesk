@@ -307,8 +307,15 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     let _ = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR(app_id.as_ptr())) };
     let opts = parse(args.iter().cloned())?;
     let config = std::path::absolute(opts.profile.as_ref().map(|p| p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?;
+    if !in_host&&managed(&opts){
+        if opts.select && !opts.new_window && !opts.shell_open && opts.mode==Mode::Explorer && !opts.focus_search {
+            if let Some(target)=opts.target.as_deref(){
+                if crate::instance::forward_selection(&config,std::path::Path::new(target))?{return Ok(());}
+            }
+        }
+        return crate::runtime::run(config,args);
+    }
     if !in_host{crate::language::initialize_profile(&config);}
-    if !in_host&&managed(&opts){return crate::runtime::run(config,args);}
     let desktop_config = config.with_file_name("desktop-fences.json");
     if opts.integration_enable{
         let exe=std::env::current_exe()?;

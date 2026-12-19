@@ -165,7 +165,7 @@ extern "C" { fn zs_menu_shared_host(enabled:i32); fn zs_menu_set_working_directo
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
+pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,ToggleFolderPin,MarkColor,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuInterceptions { pub rename: bool, pub open: bool, pub file_actions:bool }
@@ -293,6 +293,8 @@ pub struct ContextMenuOptions {
     pub color_scheme: zsdesk_core::model::explorer::ColorScheme,
     #[serde(default)]
     pub quick_first:bool,
+    #[serde(default)]pub pin_folder:Option<bool>,
+    #[serde(default)]pub mark_color:bool,
     #[serde(default)]
     pub native_first_page_apps:Option<Vec<String>>,
     pub modern: bool,
@@ -305,7 +307,7 @@ pub struct ContextMenuOptions {
     pub show_wps: bool,
 }
 impl Default for ContextMenuOptions {
-    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
+    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,pin_folder:None,mark_color:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
 }
 /// SHA-256 of the only `Windows.UI.FileExplorer.dll` build whose private
 /// presenter ABI `native/shell_menu.cpp` supports (`kExpectedMenuSha256`).
@@ -785,7 +787,7 @@ impl ShellMenu {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let mut applications = application_ids(application_count)?;
         if self.exposed_new_folder.get() { applications.push(EXPOSED_NEW_FOLDER); }
-        for i in 0..4{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
+        for i in 0..6{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
         if !options.drawn&&uses_modern_presenter(options.modern,self.extended.get()&&self.input_flags.get()&2==0,application_count,background,folder.is_some()){

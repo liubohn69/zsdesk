@@ -149,6 +149,7 @@ impl WindowState {
         })?;
         self.session.ui.file_colors = colors;
         self.session.ui.hide_file_colors = hidden;
+        self.sync_organizer();self.publish_input_preferences();self.invalidate();
         self.refresh_color();
         Ok(())
     }

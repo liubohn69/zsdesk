@@ -6,7 +6,10 @@ use anyhow::{ensure,Context,Result};
 use windows::{core::{Interface,PCWSTR},Win32::{Foundation::{HWND,LPARAM,WPARAM},System::{Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_LOCAL_SERVER,COINIT_APARTMENTTHREADED},DataExchange::COPYDATASTRUCT,Variant::VARIANT},UI::{Shell::{IShellWindows,IWebBrowser2,IShellFolderViewDual,Folder2,ShellWindows},WindowsAndMessaging::*}}};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 mod visibility_guard;
+mod wechat;
 mod supervisor;
+pub(crate) mod receiver_close;
+use receiver_close::{CloseReceipt,Disposition};
 pub use supervisor::Bridge;
 use visibility_guard::{Connection,Event,Lease};
 
@@ -193,13 +196,33 @@ fn supported_source(folder:&Path,selected:&[PathBuf])->bool {
 }
 
 fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Result<Snapshot>{
-    if unsafe{browser.Busy()}.is_ok_and(|busy|busy.as_bool()){
-        return Err(E_PENDING.into());
-    }
-    let (folder,selected)=match automation_location(browser) {
-        Ok((folder,selected)) if supported_source(&folder,&selected)=>(folder,selected),
-        _=>native_folder_location(browser,window)?,
+    snapshot_for_handoff(browser,window,pid,false)
+}
+fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,preparing_wechat:bool)->windows::core::Result<Snapshot>{
+    let busy=unsafe{browser.Busy()}.is_ok_and(|busy|busy.as_bool());
+    if busy&&!preparing_wechat{return Err(E_PENDING.into());}
+    // Document.SelectedItems can still be empty while the active DefView
+    // already has the /select target. Prefer the live view and fall back to
+    // Automation on providers that do not expose IShellBrowser.
+    let (folder,selected)=match native_folder_location(browser,window) {
+        Ok((folder,selected)) if folder.is_absolute() && selected.is_empty()=>{
+            // During startup the two interfaces may publish in either order.
+            // Only supplement a selection for the very same physical folder.
+            let items=automation_location(browser).ok()
+                .filter(|(other,items)|same_path(&folder,other)&&supported_source(&folder,items))
+                .map(|(_,items)|items).unwrap_or_default();
+            (folder,items)
+        }
+        Ok(view)=>view,
+        Err(_)=>{
+            let (folder,selected)=automation_location(browser)?;
+            if !supported_source(&folder,&selected){return Err(E_PENDING.into());}
+            (folder,selected)
+        }
     };
+    // A busy browser is never enough to finish a handoff. During preparation
+    // only, preserve an already selected file in a known WeChat directory.
+    if busy && (!wechat::message_folder(&folder)||selected.len()!=1){return Err(E_PENDING.into());}
     let this_pc=folder.to_string_lossy().eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
     Ok(Snapshot{window,pid,folder,selected,browser:browser.clone(),this_pc})
 }
@@ -248,7 +271,7 @@ fn native_folder_location(browser:&IWebBrowser2,window:HWND)->windows::core::Res
 fn snapshots(shell:&IShellWindows)->Result<Snapshots>{
     snapshots_for(shell,None)
 }
-fn snapshots_for(shell:&IShellWindows,requested:Option<&HashSet<isize>>)->Result<Snapshots>{
+fn snapshots_for(shell:&IShellWindows,requested:Option<&HashMap<isize,bool>>)->Result<Snapshots>{
     let mut result=Vec::new();let mut counts=HashMap::new();
     let explorer=PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||r"C:\Windows".into())).join("explorer.exe");
     for index in 0..unsafe{shell.Count()?}.clamp(0,128){
@@ -256,11 +279,12 @@ fn snapshots_for(shell:&IShellWindows,requested:Option<&HashSet<isize>>)->Result
         let Ok(browser)=dispatch.cast::<IWebBrowser2>()else{continue;};
         let Ok(handle)=(unsafe{browser.HWND()})else{continue;};
         let window=unsafe{GetAncestor(HWND(handle.0 as*mut _),GA_ROOT)};
-        if requested.is_some_and(|windows|!windows.contains(&(window.0 as isize))){continue;}
+        if requested.is_some_and(|windows|!windows.contains_key(&(window.0 as isize))){continue;}
         *counts.entry(window.0 as isize).or_insert(0usize)+=1;
         if !unsafe{browser.FullName()}.is_ok_and(|name|same_path(Path::new(&name.to_string()),&explorer)){continue;}
         if let Some(identity)=visibility_guard::identity(window) {
-            if let Ok(snapshot)=read_snapshot(&browser,window,identity.pid){result.push(snapshot);}
+            let preparing_wechat=requested.and_then(|windows|windows.get(&(window.0 as isize))).copied().unwrap_or(false);
+            if let Ok(snapshot)=snapshot_for_handoff(&browser,window,identity.pid,preparing_wechat){result.push(snapshot);}
         }
     }
     let multiple=counts.iter().filter_map(|(window,count)|(*count>1).then_some(*window)).collect();
@@ -329,12 +353,17 @@ impl Receiver {
 }
 struct Candidate {
     lease: Lease,
+    prepared_at:u64,
+    wechat:bool,
+    selection:wechat::Selection,
+    supported_at:Option<u64>,
+    displayed_at:Option<u64>,
     hidden: bool,
     activation_launched: bool,
     ready_at: Option<u64>,
     first: Option<Snapshot>,
     observed: Option<(Snapshot, u64)>,
-    sent: Option<(Receiver, Snapshot)>,
+    sent: Option<(Receiver, Snapshot, Arc<CloseReceipt>)>,
     confirmed: bool,
     launched: bool,
     committed: bool,
@@ -342,8 +371,18 @@ struct Candidate {
 impl Candidate {
     fn new(lease: Lease) -> Self {
         Self {
+            prepared_at:lease.started,wechat:lease.wechat,selection:Default::default(),supported_at:None,displayed_at:None,
             lease, hidden: false, activation_launched: false, ready_at: None, first: None,
             observed: None, sent: None, confirmed: false, launched: false, committed: false,
+        }
+    }
+    fn observe_source(&mut self, snapshot:&mut Snapshot,stamp:u64){
+        self.supported_at.get_or_insert(stamp);
+        self.wechat=self.lease.wechat||wechat::message_folder(&snapshot.folder);
+        if self.wechat{
+            self.selection.observe(&snapshot.folder,&mut snapshot.selected,stamp);
+        }else{
+            self.selection.forget();
         }
     }
 }
@@ -405,6 +444,21 @@ fn start_target(profile:&Path,snapshot:&Snapshot)->Result<()>{
 }
 fn can_deliver(stable_since:u64,now:u64,has_selection:bool)->bool{
     has_selection || now.saturating_sub(stable_since)>=EMPTY_STABLE_MS
+}
+fn display_ready(stable:u64,now:u64,selected:bool,filesystem:bool,wechat:bool)->bool{
+    // Selection settlement governs retiring the source, never how long we
+    // keep a verified filesystem destination from the user.
+    can_deliver(stable,now,selected)||(filesystem&&(wechat||now.saturating_sub(stable)>=120))
+}
+#[cfg(test)]
+pub(crate) fn first_wechat_packet(folder:&Path,item:&Path)->Result<Vec<u8>>{
+    let mut memory=wechat::Selection::default();
+    let mut before=vec![item.to_owned()];
+    memory.observe(folder,&mut before,859);
+    let mut after=Vec::new();
+    memory.observe(folder,&mut after,945);
+    ensure!(memory.recovered&&display_ready(945,945,!after.is_empty(),true,true),"first selection was lost");
+    crate::reveal::encode(folder,&after).context("encode recovered selection")
 }
 fn close_due(deadline:u64,now:u64,ready:u64,stable:u64,has_selection:bool)->bool{
     if now<ready || now<stable || now.saturating_add(CLOSE_RESERVE_MS)>deadline{return false;}
@@ -468,20 +522,26 @@ fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candi
     }
     let stable = candidate.observed.as_ref().map_or(stamp, |(_, at)| *at);
     let selected = !snapshot.selected.is_empty();
-    let unchanged = candidate.sent.as_ref().is_some_and(|(_, sent)| sent.equivalent(snapshot));
+    let unchanged = candidate.sent.as_ref().is_some_and(|(_, sent, _)| sent.equivalent(snapshot));
     if !unchanged { candidate.confirmed = false; }
     // Show an ordinary directory promptly, while still observing the source
     // for late selections. Never display a transient startup namespace early.
-    let display_ready = snapshot.folder.is_absolute() && stamp.saturating_sub(stable) >= 120;
-    if !display_ready && !can_deliver(stable, stamp, selected) { return Ok(()); }
+    if !display_ready(stable,stamp,selected,snapshot.folder.is_absolute(),candidate.wechat){return Ok(());}
+    if candidate.wechat && !selected && candidate.sent.as_ref().is_some_and(|(_,sent,_)|
+        sent.same_location(snapshot)&&!sent.selected.is_empty()){
+        // A cleared intermediate view cannot downgrade a file verification
+        // to a folder-only success. Leave the source recoverable on timeout.
+        return Ok(());
+    }
 
-    let receiver = match &candidate.sent {
-        Some((peer, _)) => {
-            ensure!(peer.still_registered(profile), "已接收请求的窗口已关闭，保留系统窗口");
-            *peer
+    let (receiver,closed) = match &candidate.sent {
+        Some((peer, _, receipt)) => {
+            let action=receipt.disposition(peer.still_registered(profile),unchanged,candidate.confirmed);
+            ensure!(action!=Disposition::Restore,"接收窗口已退出或目标已改变，未能确认转发，保留系统窗口");
+            (*peer,action==Disposition::Finish)
         }
         None => match find_target(profile).and_then(Receiver::at) {
-            Some(peer) => peer,
+            Some(peer) => (peer,false),
             None => {
                 ensure!(owns_integration(profile), "临时接管已结束，系统窗口保持打开");
                 dispatch.start_once(stamp, candidate.lease.deadline, || start_target(profile, snapshot))?;
@@ -491,17 +551,23 @@ fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candi
         },
     };
 
-    let due = close_due(candidate.lease.deadline, stamp, ready, stable, selected);
+    // An intentional close ends the wait for a delayed /select. It cannot
+    // authorize a different source, an unverified open or a late commit.
+    let due = closed || close_due(candidate.lease.deadline, stamp, ready, stable, selected);
+    if closed { candidate.confirmed=true; }
     if !unchanged || needs_confirmation(candidate.confirmed, selected, due) {
         let bytes = packet(snapshot)?;
         let Some(budget) = verification_budget(candidate.lease.deadline, visibility_guard::now()) else { return Ok(()); };
         ensure!(guard.active(&candidate.lease), "来源窗口已恢复");
         let target = receiver.window;
         if !unchanged {
+            let (tag,body)=snapshot.verification(&bytes);
+            let receipt=CloseReceipt::watch(receiver,tag,body);
             if !dispatch.deliver(receiver, stamp, &bytes, || {
                 send_with_budget(target, snapshot.open_tag(), &bytes, budget.min(120))
             }) { return Ok(()); }
-            candidate.sent = Some((receiver, snapshot.clone()));
+            candidate.sent = Some((receiver, snapshot.clone(),receipt));
+            candidate.displayed_at.get_or_insert_with(visibility_guard::now);
             if candidate.lease.foreground || unsafe { GetForegroundWindow() } == snapshot.window {
                 let _ = activate_from_source(profile, snapshot, target, &mut candidate.activation_launched);
             }
@@ -515,16 +581,20 @@ fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candi
     // A confirmed directory remains delivered if the user switches tabs during
     // the six-second observation. A late selection requires fresh confirmation.
     if due && candidate.confirmed && guard.active(&candidate.lease) {
-        let latest = match read_snapshot(&snapshot.browser, snapshot.window, snapshot.pid) {
+        let mut latest = match read_snapshot(&snapshot.browser, snapshot.window, snapshot.pid) {
             Ok(latest) => latest,
             Err(_) => { candidate.observed = None; return Ok(()); }
         };
+        candidate.observe_source(&mut latest,visibility_guard::now());
         if !snapshot.equivalent(&latest) {
             candidate.confirmed = false;
             candidate.observed = Some((latest, visibility_guard::now()));
             return Ok(());
         }
-        if receiver.still_registered(profile) && guard.active(&candidate.lease) {
+        let registered=receiver.still_registered(profile);
+        let accepted=candidate.sent.as_ref().is_some_and(|(_,sent,receipt)|
+            sent.equivalent(&latest) && receipt.disposition(registered,true,candidate.confirmed)!=Disposition::Restore);
+        if accepted && guard.active(&candidate.lease) {
             guard.commit(&candidate.lease)?;
             candidate.committed = true;
         }
@@ -570,7 +640,20 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                 for event in guard.events(){match event{
                     Event::Prepared(lease)=>{candidates.insert(lease.id,Candidate::new(lease));},
                     Event::Hidden(lease)=>{if let Some(candidate)=candidates.get_mut(&lease.id){candidate.lease=lease;candidate.hidden=true;}},
-                    Event::Closed{lease}=>{candidates.remove(&lease);forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));},
+                    Event::Closed{lease}=>{
+                        if let Some(done)=candidates.remove(&lease){
+                            let count=done.sent.as_ref().map(|(_,s,_)|s.selected.len()).unwrap_or(0);
+                            let elapsed=visibility_guard::now().saturating_sub(done.prepared_at);
+                            let hidden_at=done.lease.started.saturating_sub(done.prepared_at);
+                            let ready=done.supported_at.map(|at|at.saturating_sub(done.prepared_at));
+                            let delivered=done.displayed_at.map(|at|at.saturating_sub(done.prepared_at));
+                            let selected_at=done.selection.first_file_at.map(|at|at.saturating_sub(done.prepared_at));
+                            crate::window::diagnostics::record("explorer-forwarding",
+                                &format!("source-closed selected={count} cold={} mask_ms={hidden_at} elapsed_ms={elapsed} wechat={} origin_hint={} ready_ms={ready:?} accepted_ms={delivered:?} first_count={:?} first_file_ms={selected_at:?} recovered={}",
+                                    done.launched,done.wechat,done.lease.wechat,done.selection.first_count,done.selection.recovered),None);
+                        }
+                        forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));
+                    },
                     Event::Restored{lease,reason}=>{
                         let Some(candidate)=candidates.remove(&lease) else { continue; };
                         if !candidate.hidden {
@@ -600,16 +683,20 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                 // a fresh collection, including after sleep or a Shell restart.
                 if !candidates.is_empty(){
                     if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
-                    let requested:HashSet<_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
-                        .map(|candidate|candidate.lease.identity.window).collect();
+                    let requested:HashMap<_,_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
+                        .map(|c|(c.lease.identity.window,c.lease.wechat&&!c.hidden)).collect();
                     if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
-                        Ok(batch)=>{
+                        Ok(mut batch)=>{
                             if signal.stopped(){break;}
                             let mut cancel=Vec::new();
                             for(id,candidate)in &mut candidates{
-                                if !requested.contains(&candidate.lease.identity.window)||!guard.active(&candidate.lease){continue;}
+                                if !requested.contains_key(&candidate.lease.identity.window)||!guard.active(&candidate.lease){continue;}
                                 if batch.multiple.contains(&candidate.lease.identity.window){cancel.push((*id,"多标签系统窗口保持独立".to_owned()));continue;}
-                                if let Some(snapshot)=batch.views.iter().find(|view|view.window.0 as isize==candidate.lease.identity.window){
+                                if let Some(snapshot)=batch.views.iter_mut().find(|view|view.window.0 as isize==candidate.lease.identity.window){
+                                    if snapshot.pid!=candidate.lease.identity.pid{continue;}
+                                    // The first usable snapshot can be the only one with the item.
+                                    // Capture it before waiting for the guard's acknowledgement.
+                                    candidate.observe_source(snapshot,visibility_guard::now());
                                     if !candidate.hidden {
                                         // A successful snapshot identifies a supported folder.
                                         // Wait for the guard's acknowledgement before dispatch.
@@ -643,6 +730,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
         // Each pass crosses process boundaries. Once a folder is
         // confirmed we only need to catch a late /select, not poll at 200 Hz.
         let interval = if candidates.is_empty() { 25 }
+            else if candidates.values().any(|c| !c.hidden && visibility_guard::now().saturating_sub(c.prepared_at)<c.lease.paint_budget()) { 15 }
             else if candidates.values().all(|c| !c.hidden && visibility_guard::now().saturating_sub(c.lease.started)>1000) { 250 }
             else if candidates.values().all(|c| !c.hidden || c.confirmed || c.committed) { 80 }
             else { 20 };
@@ -655,7 +743,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
 fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
     if let Ok(bytes)=serde_json::to_vec(&serde_json::json!({"schema":2,"pid":std::process::id(),"active":active,"forwarded":forwarded,
         "last_error":error,"visibility_guard_pid":guard_pid,"maximum_hidden_ms":visibility_guard::LEASE_MS,
-        "maximum_prepare_ms":visibility_guard::PREPARE_MS,"selection_settle_ms":EMPTY_STABLE_MS,
+        "maximum_prepare_ms":visibility_guard::PREPARE_MS,"first_paint_ms":visibility_guard::FIRST_PAINT_MS,"wechat_paint_ms":visibility_guard::WECHAT_PAINT_MS,"wechat_display_wait_ms":0,"selection_settle_ms":EMPTY_STABLE_MS,
         "empty_observation_ms":MAX_EMPTY_OBSERVATION_MS,"empty_verify_budget_ms":EMPTY_VERIFY_BUDGET_MS,"selected_observation_ms":SELECTED_OBSERVATION_MS,
         "selection_stable_ms":SELECTION_STABLE_MS,"minimum_close_budget_ms":CLOSE_RESERVE_MS})){
         let _=crate::quick_search::control::atomic_write(&profile.with_file_name("explorer-forwarding-status.json"),&bytes);
@@ -717,6 +805,13 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
         assert!(!close_due(900,900,100,550,true));assert!(!close_due(900,1000,100,550,true));
     }
     #[test]fn provisional_folder_does_not_overtake_late_wechat_file(){
+        assert!(display_ready(938,938,false,true,true));
+        assert!(!close_due(8000,938,938,938,false));
+        assert!(!close_due(8000,2738,938,938,false));
+        assert!(display_ready(1401,1401,true,true,true));
+        assert!(display_ready(0,1800,false,true,true));
+        assert!(display_ready(0,120,false,true,false));
+        assert!(!display_ready(0,120,false,false,false));
         assert!(!can_deliver(0,150,false));
         assert!(!can_deliver(0,1400,false));
         assert!(can_deliver(1401,1401,true));
