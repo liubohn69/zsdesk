@@ -15,10 +15,11 @@ use windows::{core::{BOOL,PWSTR},Win32::{Foundation::{CloseHandle,COLORREF,FILET
         Input::KeyboardAndMouse::{GetAsyncKeyState,GetLastInputInfo,IsWindowEnabled,LASTINPUTINFO,VK_SHIFT},WindowsAndMessaging::*}}};
 
 pub(super) const LEASE_MS:u64=8000;
-// A tabbed frame has a separate, short first-paint budget while Shell publishes
-// its view. Preparation otherwise leaves Explorer visible. Only an identified
-// folder may be forwarded or closed.
-pub(super) const FIRST_PAINT_MS:u64=300;
+// An Explorer jump-list launch can show an empty frame before the Shell
+// publishes a folder or creates its first tab. This is only a visual grace
+// period. Navigation and close still require a confirmed Shell snapshot.
+pub(super) const FIRST_PAINT_MS:u64=1000;
+const FRESH_EVENT_MS:u64=120;
 pub(super) const WECHAT_PAINT_MS:u64=1500;
 const ARM_WAIT_MS:u64=20;
 pub(super) const PREPARE_MS:u64=4000;
@@ -258,8 +259,8 @@ impl Entry {
     fn preview(&mut self,stamp:u64) {
         if self.hidden||self.paint!=Paint::Armed||stamp.saturating_sub(self.lease.started)>=self.lease.paint_budget(){return;}
         let tabs=native_tab_count(self.lease.identity.hwnd());
-        if !preview_eligible(self.lease.wechat,tabs){return;}
-        // WeChat may activate the new frame before its first tab child exists.
+        if !preview_eligible(tabs){return;}
+        // Zero tab hosts is also normal on Explorer versions without tabs.
         // hide() independently checks identity, owner, modal state and Shift.
         if hide(&self.lease){self.paint=Paint::Masked;}
     }
@@ -270,7 +271,16 @@ impl Entry {
         }
     }
 }
-fn preview_eligible(wechat:bool,tabs:usize)->bool{tabs==1||(wechat&&tabs==0)}
+fn preview_eligible(tabs:usize)->bool{tabs<=1}
+impl Paint {
+    // A delayed notification or periodic rescan can discover an Explorer
+    // window that has already been visible. Skip speculative masking then.
+    fn at_discovery(event_tick:Option<u32>,stamp:u32)->Self{
+        if event_tick.is_some_and(|tick|u64::from(stamp.wrapping_sub(tick))<FRESH_EVENT_MS){
+            Self::Pending
+        }else{Self::Released}
+    }
+}
 struct Watcher{enabled:bool,heartbeat:u64,last_scan:u64,foreground:WindowKey,known:HashSet<WindowKey>,entries:HashMap<u64,Entry>,serial:u64,output:SyncSender<Event>}
 thread_local!{
     static WATCHER:RefCell<Option<Watcher>>=const{RefCell::new(None)};
@@ -286,13 +296,13 @@ unsafe extern "system" fn early_message(window:HWND,message:u32,wp:WPARAM,lp:LPA
     let pending=WATCHER.with(|slot|{
         let mut slot=slot.try_borrow_mut().ok()?;
         let watcher=slot.as_mut()?;
-        watcher.observe(EVENT_OBJECT_SHOW,source);
+        watcher.observe(EVENT_OBJECT_SHOW,source,Paint::Pending);
         watcher.entries.values().find(|e|e.lease.identity.hwnd()==source && !e.masking()
             && e.paint!=Paint::Released && now().saturating_sub(e.lease.started)<e.lease.paint_budget())
-            .map(|e|(e.lease.id,e.lease.wechat))
+            .map(|e|e.lease.id)
     });
     // Do not wait for Shell COM on a show callback.
-    if let Some((id,_))=pending.filter(|(_,wechat)|preview_eligible(*wechat,native_tab_count(source))){
+    if let Some(id)=pending.filter(|_|preview_eligible(native_tab_count(source))){
         let until=Instant::now()+Duration::from_millis(ARM_WAIT_MS);
         while Instant::now()<until {
             let waiting=WATCHER.with(|slot|{
@@ -324,11 +334,11 @@ impl Watcher {
         for key in browser_windows(){
             let window=HWND(key.0 as *mut _);
             if missed_show(self.known.contains(&key),unsafe{IsWindowVisible(window)}.as_bool(),gap){
-                self.observe(EVENT_OBJECT_SHOW,window);
+                self.observe(EVENT_OBJECT_SHOW,window,Paint::at_discovery(None,stamp as u32));
             }else if gap>RESCAN_MS*4{self.known.insert(key);}
         }
     }
-    fn observe(&mut self,event:u32,window:HWND){
+    fn observe(&mut self,event:u32,window:HWND,paint:Paint){
         let key=window.0 as isize;
         if event==EVENT_OBJECT_DESTROY{
             self.known.retain(|(handle,_,_)|*handle!=key);
@@ -364,7 +374,7 @@ impl Watcher {
         let origin=if active==window || active.0.is_null(){self.foreground}else{window_key(active)};
         let wechat=origin.1!=pid && wechat_foreground(origin);
         let stamp=now();let lease=Lease{id:self.serial,identity,original_style,started:stamp,deadline:stamp.saturating_add(LEASE_MS),foreground:active==window,wechat};
-        if self.emit(Event::Prepared(lease.clone())){self.entries.insert(lease.id,Entry{lease,paint:Paint::Pending,hidden:false,closing:false});}
+        if self.emit(Event::Prepared(lease.clone())){self.entries.insert(lease.id,Entry{lease,paint,hidden:false,closing:false});}
     }
     fn command(&mut self,command:Control)->bool{
         match command {
@@ -377,7 +387,7 @@ impl Watcher {
                         // A foreground WinEvent may arrive without a synchronous
                         // show callback. Limit the fallback to the same new frame.
                         let stamp=now();
-                        if entry.lease.wechat && stamp.saturating_sub(entry.lease.started)<120{entry.preview(stamp);}
+                        if stamp.saturating_sub(entry.lease.started)<FRESH_EVENT_MS{entry.preview(stamp);}
                     }
                 }
             }
@@ -436,10 +446,10 @@ impl Watcher {
         });
     }
 }
-unsafe extern "system" fn event_hook(_:HWINEVENTHOOK,event:u32,window:HWND,object:i32,child:i32,_:u32,_:u32){
+unsafe extern "system" fn event_hook(_:HWINEVENTHOOK,event:u32,window:HWND,object:i32,child:i32,_:u32,tick:u32){
     if object!=OBJID_WINDOW.0||child!=0{return;}
     WATCHER.with(|slot|{if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(watcher)=slot.as_mut(){
-        watcher.observe(event,window);
+        watcher.observe(event,window,Paint::at_discovery(Some(tick),now() as u32));
         if event==EVENT_SYSTEM_FOREGROUND&&!window.0.is_null(){watcher.foreground=window_key(window);}
     }}});
 }
@@ -498,17 +508,23 @@ fn run_guard()->Result<()>{
 
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn wechat_can_mask_before_tab_creation_without_affecting_codex_or_multi_tab_windows(){
+    #[test]fn wechat_origin_is_a_separate_timing_hint(){
         assert!(wechat_name(std::ffi::OsStr::new("WEIXIN.EXE")));
         assert!(wechat_name(std::ffi::OsStr::new("WeChat.exe")));
         for name in ["Codex.exe","explorer.exe","NotWeixin.exe","WeChat.exe.bak"]{
             assert!(!wechat_name(std::ffi::OsStr::new(name)));
         }
-        assert!(preview_eligible(true,0));
-        assert!(!preview_eligible(false,0));
-        assert!(preview_eligible(false,1));
-        assert!(!preview_eligible(true,2));
-        assert!(!preview_eligible(false,2));
+    }
+    #[test]fn jump_list_frames_do_not_require_a_tab_or_wechat_origin(){
+        assert!(preview_eligible(0));
+        assert!(preview_eligible(1));
+        assert!(!preview_eligible(2));
+        assert!(!preview_eligible(usize::MAX));
+        assert!(Paint::at_discovery(Some(10),11)==Paint::Pending);
+        assert!(Paint::at_discovery(Some(u32::MAX-10),20)==Paint::Pending);
+        assert!(Paint::at_discovery(Some(100),220)==Paint::Released);
+        assert!(Paint::at_discovery(None,0)==Paint::Released);
+        assert!(FIRST_PAINT_MS<INITIAL_PREPARE_MS);
     }
     #[test]fn recovery_only_admits_unseen_visible_windows_during_continuous_monitoring(){
         assert!(missed_show(false,true,RESCAN_MS));
@@ -571,22 +587,24 @@ fn run_guard()->Result<()>{
         assert!(!marked(&lease));assert!(watcher.command(Control::Commit(42)));
         assert!(unsafe{IsWindow(Some(window))}.as_bool(),"late commit closed a recovered window");
         // No confirmed destination: the short mask must expire independently.
-        let preview=Lease{id:43,started:stamp,deadline:stamp+LEASE_MS,wechat:true,..lease.clone()};
-        assert_eq!(lease.paint_budget(),300);
-        assert_eq!(preview.paint_budget(),1500);
-        unsafe{SetPropW(window,PROPERTY,Some(HANDLE(preview.id as usize as*mut _)))?;
-            SetWindowLongPtrW(window,GWL_EXSTYLE,hidden_style(original)as isize);
-            SetLayeredWindowAttributes(window,COLORREF(0),0,LWA_ALPHA)?;}
-        let mut entry=Entry{lease:preview.clone(),paint:Paint::Masked,hidden:false,closing:false};
-        for elapsed in [299,300,563,610,859,1499]{
-            entry.release_preview(stamp+elapsed);
-            ensure!(marked(&preview),"first paint mask released at {elapsed}ms");
+        ensure!(native_tab_count(window)==0,"expected a bare Explorer frame");
+        for (id,wechat,budget) in [(43,false,1000),(44,true,1500)]{
+            let preview=Lease{id,started:stamp,deadline:stamp+LEASE_MS,wechat,..lease.clone()};
+            assert_eq!(preview.paint_budget(),budget);
+            unsafe{SetPropW(window,PROPERTY,Some(HANDLE(preview.id as usize as*mut _)))?;
+                SetWindowLongPtrW(window,GWL_EXSTYLE,hidden_style(original)as isize);
+                SetLayeredWindowAttributes(window,COLORREF(0),0,LWA_ALPHA)?;}
+            let mut entry=Entry{lease:preview.clone(),paint:Paint::Masked,hidden:false,closing:false};
+            for elapsed in [299,300,343,562,594,859,budget-1]{
+                entry.release_preview(stamp+elapsed);
+                ensure!(marked(&preview),"first paint mask released at {elapsed}ms");
+            }
+            entry.release_preview(stamp+budget);
+            ensure!(!marked(&preview)&&!entry.masking(),"unconfirmed preview not released");
+            ensure!(unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32&CHANGED_STYLE==original&CHANGED_STYLE,"preview changed flags");
+            watcher.entries.insert(id,entry);
+            assert!(watcher.command(Control::Commit(id)));
         }
-        entry.release_preview(stamp+WECHAT_PAINT_MS);
-        ensure!(!marked(&preview)&&!entry.masking(),"unconfirmed preview not released");
-        ensure!(unsafe{GetWindowLongPtrW(window,GWL_EXSTYLE)}as u32&CHANGED_STYLE==original&CHANGED_STYLE,"preview changed flags");
-        watcher.entries.insert(43,entry);
-        assert!(watcher.command(Control::Commit(43)));
         ensure!(unsafe{IsWindow(Some(window))}.as_bool(),"preview closed an unverified window");
         assert!(!unsafe{IsWindowVisible(window)}.as_bool(),"synthetic test window became visible");
         Ok(())
