@@ -14,7 +14,7 @@ impl InactivePane {
 pub(super) struct InactivePane {
     pub(super) browser: Option<ExplorerBrowserHost>,
     browser_source: usize,
-    folder_sizes: folder_sizes::FolderSizes,
+    pub(super) folder_sizes: folder_sizes::FolderSizes,
     pub(super) media:media_sort::MediaSort,
     view_hwnd: HWND,
     navigation_epoch: u64,
@@ -496,17 +496,18 @@ impl WindowState {
         let previous=self.folder_sizes.status().clone();
         let location=self.current_location().clone();
         let enabled=self.session.ui.everything_folder_sizes;
-        let message=self.folder_sizes.poll(self.browser.as_ref(),&location,enabled,self.pending.is_some(),&self.config_path);
+        let thumbnails=self.session.ui.thumbnail_folder_sizes && self.picker.is_none();
+        let message=self.folder_sizes.poll_display(self.browser.as_ref(),&location,enabled,thumbnails,self.pending.is_some(),&self.config_path);
         let other_location=self.session.secondary_pane.tabs.get(self.session.secondary_pane.active_tab).map(|tab|tab.current().clone());
-        let other_message=other_location.and_then(|location|self.other_pane.folder_sizes.poll(self.other_pane.browser.as_ref(),&location,
-            enabled && self.session.ui.dual_pane,self.other_pane.pending.is_some(),&self.config_path));
+        let other_message=other_location.and_then(|location|self.other_pane.folder_sizes.poll_display(self.other_pane.browser.as_ref(),&location,
+            enabled && self.session.ui.dual_pane,thumbnails && self.session.ui.dual_pane,self.other_pane.pending.is_some(),&self.config_path));
         if let Some(message)=message.or(other_message) {self.show_message(message);}
         if previous!=*self.folder_sizes.status(){self.invalidate_rect(self.layout.status);self.invalidate_rect(self.layout.command_row);}
         unsafe{if self.folder_sizes.busy()||self.other_pane.folder_sizes.busy(){SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}else{let _=KillTimer(Some(self.hwnd),TIMER_FOLDER_SIZES);}}
     }
     pub(super) fn folder_sizes_changed(&mut self){
         self.folder_sizes.invalidate();self.other_pane.folder_sizes.invalidate();
-        if self.session.ui.everything_folder_sizes{unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}}
+        if self.session.ui.everything_folder_sizes || self.session.ui.thumbnail_folder_sizes{unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}}
     }
 
     pub(super) fn cancel_all_search_backends(&mut self){

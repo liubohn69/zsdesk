@@ -39,11 +39,11 @@ impl ChildPidl{
 }
 fn error(message:&str,code:u32)->windows::core::Error{windows::core::Error::new(HRESULT(code as i32),message)}
 fn stage(name:&str,error:windows::core::Error)->windows::core::Error{windows::core::Error::new(error.code(),format!("{name}（0x{:08X}）：{}",error.code().0 as u32,error.message()))}
-#[derive(Clone)]struct Row{item:Item,pidl:ChildPidl}
+#[derive(Clone)]struct Row{item:Item,pidl:ChildPidl,is_folder:bool}
 struct Gather{enumerator:IEnumIDList,folder:IShellFolder,rows:Vec<Row>,names:HashSet<Vec<u16>>,bytes:usize}
 impl Gather{
     fn new(view:&IFolderView2)->windows::core::Result<Self>{Ok(Self{enumerator:unsafe{view.Items(SVGIO_ALLVIEW)}?,folder:unsafe{view.GetFolder()}?,rows:Vec::new(),names:HashSet::new(),bytes:0})}
-    fn step(&mut self)->windows::core::Result<bool>{
+    fn step(&mut self,folders_only:bool,show_captions:bool)->windows::core::Result<bool>{
         for _ in 0..CHUNK{
             let mut pointers=[std::ptr::null_mut()];let mut fetched=0;
             let status=unsafe{self.enumerator.Next(&mut pointers,Some(&mut fetched))};
@@ -51,7 +51,10 @@ impl Gather{
             if fetched==0{return Ok(true);}
             let pidl=ChildPidl::take(pointers[0])?;
             let item:IShellItem=unsafe{SHCreateItemWithParent(None,&self.folder,pidl.pointer())}.map_err(|e|stage(zsdesk_core::i18n::text("读取文件夹项目"),e))?;
-            if unsafe{item.GetAttributes(SFGAO_FILESYSTEM)}?.0&SFGAO_FILESYSTEM.0==0{continue;}
+            use windows::Win32::System::SystemServices::{SFGAO_FOLDER,SFGAO_STREAM};
+            let mask=if show_captions{SFGAO_FILESYSTEM|SFGAO_FOLDER|SFGAO_STREAM}else{SFGAO_FILESYSTEM};
+            let attrs=unsafe{item.GetAttributes(mask)}?;
+            if attrs.0&SFGAO_FILESYSTEM.0==0 || (folders_only && (attrs.0&SFGAO_FOLDER.0==0 || attrs.0&SFGAO_STREAM.0!=0)){continue;}
             let value=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}.map_err(|e|stage(zsdesk_core::i18n::text("读取项目路径"),e))?;
             if value.is_null(){continue;}
             let path=unsafe{PathBuf::from(OsString::from_wide(value.as_wide()))};unsafe{CoTaskMemFree(Some(value.0.cast()))};
@@ -59,7 +62,7 @@ impl Gather{
             if !self.names.insert(pidl.0.clone()){return Err(error(zsdesk_core::i18n::text("目录正在变化，正在重新读取"),0x8000000a));}
             self.bytes=self.bytes.saturating_add(pidl.0.len()*2+name.as_encoded_bytes().len()+64);
             if self.rows.len()>=MAX_ITEMS||self.bytes>MAX_BYTES{return Err(error(zsdesk_core::i18n::text("目录项目过多，无法完整计算总大小；已保留原生大小列"),0x8007000e));}
-            self.rows.push(Row{item:Item{name},pidl});
+            self.rows.push(Row{item:Item{name},pidl,is_folder:attrs.0&SFGAO_FOLDER.0!=0 && attrs.0&SFGAO_STREAM.0==0});
             if status==HRESULT(1){return Ok(true);}
         }Ok(false)
     }
@@ -125,8 +128,12 @@ impl Drop for Worker{fn drop(&mut self){self.shared.stop.store(true,Ordering::Re
 
 #[derive(Default)]pub(super) struct FolderSizes{
     worker:Option<Worker>,generation:u64,pending:bool,view:Option<IShellView>,location:Option<PathBuf>,profile:Option<PathBuf>,
+    pub(super) captions:std::rc::Rc<super::thumbnail_sizes::Captions>,thumbnail:bool,detail_sizes:bool,
+    known:usize,done:usize,skipped:u64,
     columns:Option<Columns>,notify:Option<ChangeNotify>,watch:Option<FilesystemWatch>,gather:Option<Gather>,rows:Arc<Vec<Row>>,
-    originals:Vec<Option<Variant>>,values:Vec<Option<Value>>,count:Option<i32>,dirty:Option<Instant>,
+    originals:Vec<Option<Variant>>,
+    #[cfg(test)] values:Vec<Option<Value>>,
+    count:Option<i32>,dirty:Option<Instant>,
     last_refresh:Option<Instant>,last_poll:Option<Instant>,last_order:Option<Instant>,order_dirty:bool,retry_after:Option<Instant>,failures:u8,blocked:bool,status:Status,
 }
 impl FolderSizes{
@@ -146,20 +153,32 @@ impl FolderSizes{
         if let Some(folder)=self.view.as_ref().and_then(|view|view.cast::<IFolderView2>().ok()){
             for (row,original) in self.rows.iter().zip(&mut self.originals){if let Some(original)=original.take(){let _=unsafe{folder.SetViewProperty(row.pidl.pointer(),&PKEY_TOTAL_SIZE,&original.0)};}}
         }
-        self.rows=Arc::new(Vec::new());self.originals.clear();self.values.clear();
+        self.rows=Arc::new(Vec::new());self.originals=Vec::new();
+        #[cfg(test)]{self.values=Vec::new();}
+        self.known=0;self.done=0;self.skipped=0;self.captions.clear();
     }
     pub(super) fn cancel(&mut self){
         self.stop_work();self.notify=None;self.watch=None;self.columns=None;self.view=None;self.location=None;self.profile=None;self.count=None;
+        self.captions.detach();self.thumbnail=false;self.detail_sizes=false;
         self.dirty=None;self.last_refresh=None;self.last_poll=None;self.retry_after=None;self.failures=0;self.blocked=false;self.status=Status::Disabled;
     }
     fn unavailable(&mut self,message:String)->Option<String>{let status=Status::Unavailable(message.clone());if self.status==status{return None;}self.status=status;Some(message)}
+    #[cfg(test)]
     pub(super) fn poll(&mut self,browser:Option<&ExplorerBrowserHost>,location:&ShellLocation,enabled:bool,navigating:bool,profile:&Path)->Option<String>{
-        if !enabled||navigating{if self.view.is_some()||self.pending{self.cancel();}if !enabled{self.worker=None;}return None;}
+        self.poll_display(browser,location,enabled,false,navigating,profile)
+    }
+    pub(super) fn poll_display(&mut self,browser:Option<&ExplorerBrowserHost>,location:&ShellLocation,enabled:bool,thumbnails:bool,navigating:bool,profile:&Path)->Option<String>{
+        if (!enabled&&!thumbnails)||navigating{if self.view.is_some()||self.pending{self.cancel();}if !enabled&&!thumbnails{self.worker=None;}return None;}
         let ShellLocation::Path(path)=location else{if self.view.is_some(){self.cancel();}return None;};
         let Some(view)=browser.and_then(|browser|unsafe{browser.current_view()}.ok())else{return None;};
         if interaction_active(&view){return None;}
-        let same=self.view.as_ref().is_some_and(|old|old.cast::<IUnknown>().ok()==view.cast::<IUnknown>().ok())&&self.location.as_ref()==Some(path)&&self.profile.as_deref()==Some(profile);
-        if !same{self.cancel();self.view=Some(view.clone());self.location=Some(path.clone());self.profile=Some(profile.into());}
+        let icon=if thumbnails {browser.and_then(|b|b.view_mode()).filter(|(mode,size)|
+            *size>=48 && matches!(*mode,1|5|8)).and_then(|(_,size)|super::size_units::find_list(unsafe{view.GetWindow()}.ok()?).map(|l|(l,size)))}else{None};
+        if !enabled && icon.is_none(){if self.view.is_some(){self.cancel();}self.worker=None;return None;}
+        let thumb=icon.is_some();
+        let same=self.thumbnail==thumb && self.detail_sizes==enabled && self.view.as_ref().is_some_and(|old|old.cast::<IUnknown>().ok()==view.cast::<IUnknown>().ok())&&self.location.as_ref()==Some(path)&&self.profile.as_deref()==Some(profile);
+        if !same{self.cancel();self.thumbnail=thumb;self.detail_sizes=enabled;self.view=Some(view.clone());self.location=Some(path.clone());self.profile=Some(profile.into());}
+        if let Some((list,size))=icon {self.captions.configure(list,size);}
         if self.last_poll.is_some_and(|last|last.elapsed()<Duration::from_millis(60)){return None;}self.last_poll=Some(Instant::now());
         match self.watch.as_ref().map(FilesystemWatch::changed){
             Some(Ok(true))=>self.invalidate(),Some(Err(_))=>{self.watch=None;self.invalidate();},_=>(),
@@ -170,9 +189,9 @@ impl FolderSizes{
         if count as usize>MAX_ITEMS{self.stop_work();self.columns=None;self.watch=None;self.notify=None;self.blocked=true;self.count=Some(count);return self.unavailable(zsdesk_core::i18n::text("目录项目过多，无法完整计算总大小；已保留原生大小列").into());}
         if self.blocked{return None;}
         if self.retry_after.is_some_and(|until|Instant::now()<until){return None;}
-        if self.columns.is_none(){match Columns::activate(&view){Ok(columns)=>self.columns=Some(columns),Err(error)=>return self.unavailable(zsdesk_core::tr_format!("此视图不支持总大小列：{error}", error=error))}}
+        if enabled && self.columns.is_none(){match Columns::activate(&view){Ok(columns)=>self.columns=Some(columns),Err(error)=>return self.unavailable(zsdesk_core::tr_format!("此视图不支持总大小列：{error}", error=error))}}
         if let Some(columns)=&mut self.columns{if let Err(error)=columns.synchronize(){return self.unavailable(zsdesk_core::tr_format!("无法更新总大小列：{error}", error=error));}}
-        if !details_with_total_column(&view,&folder)&&!folder_totals::ordered_by_totals(&view){
+        if !thumb && !details_with_total_column(&view,&folder)&&!folder_totals::ordered_by_totals(&view){
             if self.pending||self.gather.is_some()||!self.rows.is_empty(){self.stop_work();}
             self.last_refresh=None;self.watch=None;self.notify=None;self.dirty=None;
             self.status=Status::WaitingForDetails;return None;
@@ -186,11 +205,12 @@ impl FolderSizes{
             match Gather::new(&folder){Ok(gather)=>self.gather=Some(gather),Err(error)=>return self.retry(zsdesk_core::tr_format!("无法枚举目录：{error}", error=error))}
         }
         if let Some(gather)=&mut self.gather{
-            match gather.step(){
+            match gather.step(thumb && !enabled,thumb){
                 Ok(false)=>return None,
                 Ok(true)=>{
                     let rows=self.gather.take().unwrap().rows;self.failures=0;self.rows=Arc::new(rows);
-                    self.originals=(0..self.rows.len()).map(|_|None).collect();self.values=vec![None;self.rows.len()];
+                    if enabled{self.originals=(0..self.rows.len()).map(|_|None).collect();}
+                    #[cfg(test)]{self.values=vec![None;self.rows.len()];}
                     if self.rows.is_empty(){self.columns=None;self.notify=None;self.watch=None;self.blocked=true;self.last_refresh=Some(Instant::now());self.status=Status::WaitingForDetails;return None;}
                     if self.worker.is_none(){match Worker::new(){Ok(worker)=>self.worker=Some(worker),Err(error)=>return self.retry(zsdesk_core::tr_format!("无法启动大小计算：{error}", error=error))}}
                     self.generation=self.generation.wrapping_add(1);self.pending=true;self.status=Status::Pending{done:0,total:self.rows.len()};
@@ -206,13 +226,24 @@ impl FolderSizes{
                 ResultValue::Watch(watch)=>self.watch=watch,
                 ResultValue::Value(index,mut value)=>{
                     let Some(row)=self.rows.get(index)else{continue;};
+                    self.done+=1; self.skipped=self.skipped.saturating_add(value.skipped_links);
                     if let Some(size)=value.bytes{
-                        if self.originals[index].is_none(){self.originals[index]=Some(Variant(unsafe{folder.GetViewProperty(row.pidl.pointer(),&PKEY_TOTAL_SIZE)}.unwrap_or_default()));}
-                        if let Err(error)=write_size(&folder,&row.pidl,size){super::diagnostics::record("folder-sizes",&zsdesk_core::tr_format!("设置总大小：{error}", error=error),Some(error.code().0));self.invalidate();continue;}
+                        self.known+=1;
+                        if thumb {
+                            // Only real folders get captions, never the files whose
+                            // size is already present in the native property store.
+                            if row.is_folder {
+                                self.captions.insert(&path.join(&row.item.name),size);
+                            }
+                        }
+                        if enabled{
+                            if self.originals[index].is_none(){self.originals[index]=Some(Variant(unsafe{folder.GetViewProperty(row.pidl.pointer(),&PKEY_TOTAL_SIZE)}.unwrap_or_default()));}
+                            if let Err(error)=write_size(&folder,&row.pidl,size){super::diagnostics::record("folder-sizes",&zsdesk_core::tr_format!("设置总大小：{error}", error=error),Some(error.code().0));self.invalidate();continue;}
+                        }
                         changed=true;
                     }
                     if let Some(error)=value.error.take(){super::diagnostics::record("folder-sizes",&error,None);}
-                    self.values[index]=Some(value);
+                    #[cfg(test)]{self.values[index]=Some(value);}
                 },
                 ResultValue::Done(error)=>{
                     self.pending=false;self.last_refresh=Some(Instant::now());
@@ -220,14 +251,18 @@ impl FolderSizes{
                 }
             }
         }
-        if changed{self.order_dirty=true;invalidate(&view);}
+        if changed{self.order_dirty=enabled;invalidate(&view);}
         if self.order_dirty&&(!self.pending||self.last_order.is_none_or(|last|last.elapsed()>=Duration::from_millis(500))){
             if let Err(error)=folder_totals::refresh_order(&view){return self.retry(zsdesk_core::tr_format!("总大小排序未完成：{error}", error=error));}
             self.order_dirty=false;self.last_order=Some(Instant::now());
         }
-        let known=self.values.iter().filter(|value|value.as_ref().is_some_and(|value|value.bytes.is_some())).count();
-        let done=self.values.iter().filter(|value|value.is_some()).count();let skipped_links=self.values.iter().filter_map(|value|value.as_ref()).map(|value|value.skipped_links).sum();
-        self.status=if self.pending||self.dirty.is_some(){Status::Pending{done,total:self.rows.len()}}else{Status::Ready{known,unknown:self.rows.len()-known,skipped_links}};
+        self.status=if self.pending||self.dirty.is_some(){Status::Pending{done:self.done,total:self.rows.len()}}
+            else{Status::Ready{known:self.known,unknown:self.done.saturating_sub(self.known),skipped_links:self.skipped}};
+        if thumb && !enabled && !self.pending && self.gather.is_none() && !self.rows.is_empty(){
+            // The caption map is sufficient after a thumbnail-only pass. Drop
+            // all per-item PIDLs as soon as the last worker reply is consumed.
+            self.rows=Arc::new(Vec::new());
+        }
         None
     }
     fn retry(&mut self,message:String)->Option<String>{

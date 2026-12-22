@@ -226,8 +226,8 @@ fn pending_collection_allowed(config: &DesktopConfig, known: &HashSet<String>, k
         && fence.members.iter().any(|member| member.eq_ignore_ascii_case(key)))
 }
 
-const MAX_COLD_ICONS: usize = 128;
-const MAX_COLD_ICON_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_COLD_ICONS: usize = 96;
+const MAX_COLD_ICON_BYTES: u64 = 4 * 1024 * 1024;
 type IconKey = (String, i32);
 struct IconSlot {
     wic: Option<IWICBitmapSource>, bitmap: Option<(u64, ID2D1Bitmap)>, request: Option<u64>,
@@ -244,11 +244,17 @@ impl IconSlot {
 /// Visible images form the required working set. Only the reusable cold cache
 /// is budgeted; evicting a visible bitmap would cause decode/repaint thrashing.
 fn trim_cold_icons(icons: &mut HashMap<IconKey, IconSlot>, visible: &HashSet<IconKey>) {
-    let mut cold: Vec<_> = icons.iter().filter(|(key, _)| !visible.contains(*key))
-        .map(|(key, slot)| (key.clone(), slot.last_used, slot.pixel_bytes())).collect();
-    cold.sort_unstable_by_key(|(_, used, _)| *used);
-    let mut bytes: u64 = cold.iter().map(|(_, _, bytes)| *bytes).sum();
-    let mut count = cold.len();
+    // Do not duplicate path strings and sort on every pointer repaint when
+    // the cache is already within both limits.
+    let mut count=0usize;
+    let mut bytes=0u64;
+    for (key,slot) in icons.iter(){
+        if !visible.contains(key){count+=1;bytes=bytes.saturating_add(slot.pixel_bytes());}
+    }
+    if count<=MAX_COLD_ICONS && bytes<=MAX_COLD_ICON_BYTES{return;}
+    let mut cold:Vec<_>=icons.iter().filter(|(key,_)|!visible.contains(*key))
+        .map(|(key,slot)|(key.clone(),slot.last_used,slot.pixel_bytes())).collect();
+    cold.sort_unstable_by_key(|(_,used,_)|*used);
     for (key, _, size) in cold {
         if count <= MAX_COLD_ICONS && bytes <= MAX_COLD_ICON_BYTES { break; }
         icons.remove(&key); count -= 1; bytes = bytes.saturating_sub(size);
@@ -1118,6 +1124,8 @@ impl DesktopHost {
         // it visible after these application-owned staging surfaces are released.
         for window in &mut self.fences {window.surface=None;}
         for slot in self.icons.values_mut(){slot.bitmap=None;}
+        self.prune_icon_cache();
+        if self.icons.capacity()>self.icons.len().saturating_mul(4).max(256){self.icons.shrink_to_fit();}
         self.gfx.release_device_resources();
         zsdesk_windows::gfx::reclaim_unused_heap_pages();
     }
@@ -2037,6 +2045,7 @@ impl DesktopHost {
         let Some(index) = self.win_index(id) else { return };
         let Some(fence) = self.config.fence(id).cloned() else { return };
         let win = &mut self.fences[index];
+        if win.rename.is_some(){return;}
         let g = win.geometry(&fence);
         let mut client = screen;
         let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(win.hwnd, &mut client) };
@@ -2200,8 +2209,16 @@ impl DesktopHost {
         self.commit_rename_if_any(id);
         let Some(index) = self.win_index(id) else { return };
         let Some(fence) = self.config.fence(id).cloned() else { return };
-        let win = &self.fences[index];
-        let g = win.geometry(&fence);
+        let win = &mut self.fences[index];
+        let mut g = win.geometry(&fence);
+        if let RenameTarget::Item(key)=&target {
+            let Some(i)=win.entries.iter().position(|e| &e.key==key) else{return;};
+            let Some(cell)=g.cells.get(i) else{return;};
+            if cell.cell.y<g.content.y {win.scroll-=g.content.y-cell.cell.y;}
+            else if cell.cell.bottom()>g.content.bottom(){win.scroll+=cell.cell.bottom()-g.content.bottom();}
+            win.scroll=win.scroll.clamp(0,g.max_scroll);
+            g=win.geometry(&fence);
+        }
         let (rect, text, multiline) = match &target {
             RenameTarget::Title if win.tabbed() => {
                 let active = win.active_index();
@@ -2218,21 +2235,16 @@ impl DesktopHost {
                 (r, name, fence.view == FenceView::Icons)
             }
         };
-        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        let mut style = WS_CHILD | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
-        if multiline { style = WS_CHILD | WS_BORDER | WINDOW_STYLE((ES_MULTILINE | ES_CENTER | ES_AUTOVSCROLL) as u32); }
-        let Ok(edit) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("EDIT"), PCWSTR(wide.as_ptr()), style,
-            rect.x, rect.y, rect.width, rect.height, Some(win.hwnd), None, None, None) }) else { return };
-        super::prepare_rename_edit(edit, win.hwnd, win.dpi);
-        // Select the name without extension, like Explorer.
-        let stem = match &target { RenameTarget::Item(_) if !text.starts_with('.') => text.rfind('.').unwrap_or(text.len()), _ => text.len() };
-        let stem = text[..stem].encode_utf16().count();
-        unsafe {
-            SendMessageW(edit, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(stem as isize)));
-            let _ = ShowWindow(edit, SW_SHOW);
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
-        }
-        self.fences[index].rename = Some((edit, target));
+        let select_stem=match &target{
+            RenameTarget::Item(key)=>win.entries.iter().find(|e|&e.key==key).is_some_and(|e|!e.is_folder),
+            RenameTarget::Title=>false,
+        };
+        let end=super::rename_selection_end(&text,select_stem);
+        // Fence pixels come from UpdateLayeredWindow. Ordinary child EDITs
+        // are not part of that bitmap. Use an opaque popup owned by our
+        // hidden host, independent of Explorer's desktop child hierarchy.
+        let Some(edit)=super::create_rename_edit(self.hwnd,win.hwnd,win.dpi,rect,&text,multiline,end) else{return;};
+        win.rename=Some((edit,target));
         self.render(id);
     }
 
@@ -2240,8 +2252,11 @@ impl DesktopHost {
     pub fn finish_rename(&mut self, id: u64, commit: bool) -> After {
         let Some(index) = self.win_index(id) else { return After::Nothing };
         let Some((edit, target)) = self.fences[index].rename.take() else { return After::Nothing };
+        if !unsafe{IsWindow(Some(edit))}.as_bool(){self.render(id);return After::Nothing;}
         let text = super::window_text(edit);
+        let focused=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()}==edit;
         let _ = unsafe { DestroyWindow(edit) };
+        if focused && !self.shutting_down {super::layer::focus(self.fences[index].hwnd);}
         let text = text.trim().to_string();
         let mut after = After::Nothing;
         if commit && !text.is_empty() {
@@ -2250,7 +2265,13 @@ impl DesktopHost {
                     if let Some(f) = self.config.fence_mut(id) { f.title = text; }
                     self.schedule_save();
                 }
-                RenameTarget::Item(key) => after = After::Rename { fence: id, key, name: text },
+                RenameTarget::Item(key) => {
+                    if let Some(entry)=self.fences[index].entries.iter().find(|e|e.key==key) {
+                        if desktop::editing_name(&entry.pidl).as_deref()!=Some(&text) {
+                            after=After::Rename{fence:id,key,name:text};
+                        }
+                    }
+                }
             }
         }
         self.render(id);

@@ -259,6 +259,31 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
                 "selection painting changed the address");
         }
         runner.slot.borrow_mut().as_mut().unwrap().end_address_edit();
+        let search=runner.slot.borrow().as_ref().unwrap().search_edit;
+        let original=navigation::window_text(search);
+        unsafe{let _=SetFocus(Some(search));SetWindowTextW(search,PCWSTR(wide("文件搜索 123 ABC").as_ptr()))?;}
+        for (focus,select) in [(true,true),(true,false),(false,false)]{
+            unsafe{
+                SendMessageW(search,EM_SETSEL,Some(WPARAM(0)),Some(LPARAM(if select{-1}else{0})));
+                if !focus{let _=SetFocus(Some(runner.hwnd));}
+            }
+            let mut rect=RECT::default();unsafe{GetClientRect(search,&mut rect)}?;
+            let surface=Surface::new(rect.right,rect.bottom).context("search DIB")?;
+            unsafe{
+                SendMessageW(search,WM_PRINTCLIENT,Some(WPARAM(surface.dc.0 as usize)),Some(LPARAM((PRF_CLIENT|PRF_ERASEBKGND)as isize)));
+                let _=windows::Win32::Graphics::Gdi::GdiFlush();
+            }
+            let pixels=unsafe{std::slice::from_raw_parts(surface.bits,surface.pixel_bytes()as usize)};
+            let bg=&pixels[..3];
+            let mut contrast=0;
+            for p in pixels.chunks_exact(4){
+                ensure!(p[3]==255,"search alpha leak, {scheme:?}, focus={focus}");
+                if p[..3].iter().zip(bg).map(|(a,b)|u32::from(a.abs_diff(*b))).sum::<u32>()>300{contrast+=1;}
+            }
+            ensure!(contrast>12 && navigation::window_text(search)=="文件搜索 123 ABC","unreadable search, {scheme:?} focus={focus}");
+            println!("search {scheme:?}: focus={focus}, selection={select}, contrasting pixels={contrast}");
+        }
+        unsafe{SetWindowTextW(search,PCWSTR(wide(&original).as_ptr()))?;let _=KillTimer(Some(runner.hwnd),TIMER_SEARCH);}
     }
     Ok(())
 }
@@ -610,6 +635,90 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
         Ok(serde_json::json!({"mixed_media":true,"ascending_and_descending":true,"pin_restore":true,"color_list":true}))
     })
 }
+#[test]
+#[ignore="Original Shell renderer without size, color or font preferences, on an isolated desktop"]
+fn native_ctrl_click_directui_folder()->Result<()>{
+    isolated_navigation("ctrl-directui",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let runner=create(root)?;
+        let dir=root.join("root");let target=dir.join("素材");
+        fs::create_dir_all(&target)?;
+        go(&runner,&dir)?;
+        {
+            let mut slot=runner.slot.borrow_mut();let s=slot.as_mut().unwrap();
+            s.apply_interface_choice("ctrl-click-folder-tab");
+            s.browser.as_ref().unwrap().set_view_mode(4,16)?;
+        }
+        settled(&runner)?;pump(runner.hwnd,360);
+        let hwnd=view(&runner)?;
+        let mut click=hover_preview::MiddleClick::new(runner.hwnd);
+        let old=runner.slot.borrow().as_ref().unwrap().session.tabs.len();
+        let mut matched=false;
+        for y in [42,32,52,62,70,79,88,98,110,122]{
+            let mut pt=POINT{x:46,y};
+            let lp=LPARAM(((y<<16)|46)as isize);
+            unsafe{ClientToScreen(hwnd,&mut pt)}.ok()?;
+            let mut msg=MSG{hwnd,pt,lParam:lp,wParam:WPARAM(9),message:WM_LBUTTONDOWN,..Default::default()};
+            if !click.process(&msg,&runner.slot){continue;}
+            msg.wParam=WPARAM(8);msg.message=WM_LBUTTONUP;
+            ensure!(click.process(&msg,&runner.slot),"release failed");
+            matched=true;break;
+        }
+        ensure!(matched,"default Shell item not recognized");
+        settled(&runner)?;pump(runner.hwnd,120);
+        ensure!(path(&runner)==ShellLocation::Path(target) && runner.slot.borrow().as_ref().unwrap().session.tabs.len()==old+1,"default view did not open the exact folder");
+        Ok(serde_json::json!({"default_renderer":true}))
+    })
+}
+#[test]
+#[ignore="Local Ctrl+click through the actual Shell list on an unswitched desktop"]
+fn native_ctrl_click_folder_tab_and_multiselect()->Result<()>{
+    isolated_navigation("ctrl-click",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let runner=create(root)?;
+        let dir=root.join("测试");let target=dir.join("模型库");
+        fs::create_dir_all(&target)?;fs::write(dir.join("project.txt"),b"demo")?;
+        go(&runner,&dir)?;
+        {
+            let mut slot=runner.slot.borrow_mut();let s=slot.as_mut().unwrap();
+            ensure!(!s.session.ui.ctrl_click_folder_tab && !s.session.ui.thumbnail_folder_sizes,"new settings are not opt-in");
+            s.apply_interface_choice("thumbnail-folder-sizes");
+        }
+        settled(&runner)?;pump(runner.hwnd,160);
+        let list={
+            let slot=runner.slot.borrow();let s=slot.as_ref().unwrap();
+            s.browser.as_ref().unwrap().set_view_mode(4,16)?;
+            size_units::find_list(s.view_hwnd).context("native click target")?
+        };
+        pump(runner.hwnd,160);
+        let event=|i:usize,down:bool|->Result<MSG>{
+            let mut r=RECT{left:LVIR_LABEL as i32,..Default::default()};
+            ensure!(unsafe{SendMessageW(list,LVM_GETITEMRECT,Some(WPARAM(i)),Some(LPARAM(&mut r as*mut _ as isize)))}.0!=0,"missing row");
+            let mut pt=POINT{x:r.left+6,y:(r.top+r.bottom)/2};
+            let lp=LPARAM(((pt.x as u16 as u32)|((pt.y as u16 as u32)<<16))as isize);
+            unsafe{ClientToScreen(list,&mut pt)}.ok()?;
+            Ok(MSG{hwnd:list,pt,lParam:lp,wParam:WPARAM(if down{9}else{8}),message:if down{WM_LBUTTONDOWN}else{WM_LBUTTONUP},..Default::default()})
+        };
+        let mut click=hover_preview::MiddleClick::new(runner.hwnd);
+        let items=runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().item_paths_limit(3);
+        let index=items.iter().position(|x|Path::new(x)==target).context("folder row")?;
+        ensure!(!click.process(&event(index,true)?,&runner.slot),"disabled Ctrl+click intercepted");
+        runner.slot.borrow_mut().as_mut().unwrap().apply_interface_choice("ctrl-click-folder-tab");
+        ensure!(!click.process(&event(1-index,true)?,&runner.slot),"file Ctrl selection intercepted");
+        let mut shifted=event(index,true)?;shifted.wParam.0|=4;
+        ensure!(!click.process(&shifted,&runner.slot),"Ctrl+Shift selection intercepted");
+        let count=runner.slot.borrow().as_ref().unwrap().session.tabs.len();
+        ensure!(click.process(&event(index,true)?,&runner.slot),"Ctrl+click folder not intercepted");
+        ensure!(click.process(&event(index,false)?,&runner.slot),"folder release not consumed");
+        settled(&runner)?;pump(runner.hwnd,160);
+        ensure!(path(&runner)==ShellLocation::Path(target),"wrong Ctrl+click destination");
+        let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
+        ensure!(state.session.tabs.len()==count+1,"not exactly one new tab");
+        let ui=storage::load(&state.config_path)?.ui;ensure!(ui.ctrl_click_folder_tab && ui.thumbnail_folder_sizes && !ui.everything_folder_sizes,"independent settings lost");
+        Ok(serde_json::json!({"folder_tab":true,"files_native":true,"disabled_native":true}))
+    })
+}
+
 #[test]
 #[ignore="Private desktop, excludes all user Recycle Bin items"]
 fn native_dark_recycle_tab_exit_keeps_themed_browser()->Result<()>{

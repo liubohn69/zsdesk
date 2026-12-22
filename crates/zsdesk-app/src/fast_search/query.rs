@@ -28,7 +28,7 @@ impl Parser{
         match token{Some(Token::Not)=>Ok(Expr::Not(Box::new(self.atom(depth+1)?))),Some(Token::Open)=>{let value=self.or(depth+1)?;ensure!(self.tokens.get(self.at)==Some(&Token::Close),"搜索分组未闭合");self.at+=1;Ok(value)},
             Some(Token::Word(text))=>{let text=text.to_lowercase().replace('/',"\\");
                 if text=="folder:"{return Ok(Expr::Kind(true));}if text=="file:"{return Ok(Expr::Kind(false));}
-                if let Some(value)=text.strip_prefix("ext:"){let values:Vec<_>=value.split(';').filter(|v|!v.is_empty()).map(|v|v.trim_start_matches('.').to_owned()).collect();ensure!(!values.is_empty(),"文件类型筛选为空");return Ok(Expr::Ext(values));}
+                if let Some(value)=text.strip_prefix("ext:"){let values:Vec<_>=value.split(';').map(|v|v.trim_start_matches('.')).filter(|v|!v.is_empty()).map(str::to_owned).collect();ensure!(!values.is_empty(),"文件类型筛选为空");return Ok(Expr::Ext(values));}
                 if let Some(value)=text.strip_prefix("path:"){ensure!(!value.is_empty(),"路径筛选为空");return Ok(Expr::Path(Pattern::new(value)));}
                 if text.contains('\\'){return Ok(Expr::Path(Pattern::new(&text)));}
                 if text.contains(':'){bail!("自带搜索支持文件名、通配符、分组、排除、ext:、file:、folder: 和 path:；此语法可切换 Everything 使用");}
@@ -105,11 +105,42 @@ fn pinyin_initial(ch:char)->Option<u8>{
 }
 fn initials_match(query:&str,name:&str)->bool{
     if query.is_empty()||!query.bytes().all(|c|c.is_ascii_alphanumeric()){return false;}
-    let initials:String=name.chars().map(|ch|pinyin_initial(ch).map_or(ch,char::from)).collect();
-    initials.contains(query)
+    // Avoid building a String for every filename. A Windows filename is
+    // normally at most 255 UTF-16 units, even shorter as ASCII initials.
+    if query.len()>name.len(){return false;}
+    let mut bytes=[0u8;256];
+    let mut used=0;
+    let mut spill=Vec::new();
+    for ch in name.chars(){
+        let b=if ch.is_ascii(){ch as u8}else{pinyin_initial(ch).unwrap_or(0)};
+        if used<bytes.len(){bytes[used]=b;}else{
+            if spill.is_empty(){spill.extend_from_slice(&bytes);}
+            spill.push(b);
+        }
+        used+=1;
+    }
+    let initials=if spill.is_empty(){&bytes[..used]}else{spill.as_slice()};
+    std::str::from_utf8(initials).is_ok_and(|text|text.contains(query))
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    #[ignore="Synthetic multilingual filename scan, no file IO"]
+    fn pinyin_matching_benchmark(){
+        let names=(0..20000).map(|i|format!("项目{i:05}-图纸装修清单-工程材料-2026-修订版.docx")).collect::<Vec<_>>();
+        let tests=std::array::from_fn::<_,4,_>(|_|Query::parse("gccl",true).unwrap());
+        let start=std::time::Instant::now();
+        let mut found=0;
+        for q in &tests {for name in &names{if q.probe(std::hint::black_box(name),false)==Probe::Yes{found+=1;}}}
+        assert_eq!(found,80000);
+        println!("synthetic pinyin hits={found} elapsed_us={}",start.elapsed().as_micros());
+    }
+    #[test]fn initials_keep_non_pinyin_boundaries_and_long_names(){
+        assert!(initials_match("a12gc","项目a12工程"));
+        assert!(!initials_match("zgr","中国📁人"));
+        assert!(initials_match("aaaab",&format!("{}b","啊".repeat(300))));
+        assert!(Query::parse("ext:...",false).is_err());
+    }
     #[test]fn generated_initials_match_the_pinyin_tables(){
         use pinyin::ToPinyin;
         for code in 0..=0x10FFFFu32 {

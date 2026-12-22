@@ -52,7 +52,8 @@ pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> 
     use windows::Win32::{Foundation::SIZE, Graphics::Gdi::{
         ExtTextOutW, FillRect, GetTextExtentPoint32W, GdiFlush, SelectObject, ETO_CLIPPED, ETO_OPAQUE, HGDIOBJ,
     }};
-    if unsafe { GetFocus() } != edit || edit_composing(edit) || theme::high_contrast() { return false; }
+    if edit_composing(edit) || theme::high_contrast() { return false; }
+    let focused=unsafe{GetFocus()}==edit;
     let Some(colors) = edit_colors(owner) else { return false; };
     let mut first = 0u32;
     let mut last = 0u32;
@@ -67,11 +68,12 @@ pub(super) fn paint_selection(edit: HWND, owner: HWND, msg: u32, wp: WPARAM) -> 
     let Some(buffer) = Surface::new(bounds.right, bounds.bottom) else { return false; };
     let dc = buffer.dc;
     unsafe {
-        FillRect(dc, &bounds, HBRUSH(colors.focused as *mut _));
+        let brush=if focused{colors.focused}else{colors.normal};
+        FillRect(dc,&bounds,HBRUSH(brush as *mut _));
         DefSubclassProc(edit, WM_PRINTCLIENT, WPARAM(dc.0 as usize), LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize));
     }
     let length = unsafe { GetWindowTextLengthW(edit) };
-    if first < last && (1..=32767).contains(&length) && last <= length as u32 {
+    if focused && first < last && (1..=32767).contains(&length) && last <= length as u32 {
         let mut text = vec![0u16; length as usize + 1];
         let copied = unsafe { GetWindowTextW(edit, &mut text) };
         let pos = |i: u32| unsafe { SendMessageW(edit, EM_POSFROMCHAR, Some(WPARAM(i as usize)), None) }.0;

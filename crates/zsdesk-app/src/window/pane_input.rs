@@ -9,7 +9,7 @@ static BLANK_CONTEXTS:OnceLock<Mutex<HashMap<isize,usize>>>=OnceLock::new();
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Identity {pub source:usize,pub tab:u64,pub epoch:u64}
-pub(super) enum Intent {MarkFolder(PathBuf,bool),Action(usize),Wheel(i32),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
+pub(super) enum Intent {MarkFolder(PathBuf,bool),Action(usize),Wheel(i32),FreshFolder(PathBuf),OpenFolder(PathBuf),OpenFolders(Vec<PathBuf>),RevealResult(PathBuf),RevealStorage(PathBuf),OpenExplicit{path:PathBuf,new_window:bool},NavigateFolder(ShellLocation),SubmitAddress(String),CreatedItem(zsdesk_windows::shell::new_menu::CreatedItem),ContextCatalog(Vec<zsdesk_windows::shell::menu::MenuCatalogItem>),NativeApps(Vec<(String,String)>),ContextMenu(POINT),RenameChild(PathBuf),TransferMessage(String)}
 struct Envelope {owner:isize,identity:Identity,intent:Intent}
 
 pub(super) fn post(owner:HWND,identity:Identity,intent:Intent)->bool {
@@ -312,6 +312,12 @@ impl WindowState {
             Intent::ContextMenu(_)=>{}, // Dispatched before the WindowState borrow.
             Intent::Action(action)=>self.pane_action(envelope.identity.source,action),
             Intent::Wheel(delta)=>self.pane_wheel(envelope.identity.source,delta),
+            Intent::FreshFolder(path)=>{
+                if self.picker.is_none() && self.pending.is_none() && self.session.ui.ctrl_click_folder_tab
+                    && self.browser_source==envelope.identity.source && path.is_absolute(){
+                    unsafe{self.fresh_tab(ShellLocation::Path(path));}
+                }
+            }
             Intent::OpenFolder(path)=>self.pane_open_folder(envelope.identity.source,path),
             Intent::OpenFolders(paths)=>self.pane_open_folders(envelope.identity.source,paths),
             Intent::NavigateFolder(location)=>self.pane_navigate_folder(envelope.identity.source,location),

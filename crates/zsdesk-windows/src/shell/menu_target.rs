@@ -191,6 +191,26 @@ fn pointer_hit(view:HWND,source:HWND,position:LPARAM)->Hit{
 
 pub(super) fn classify(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{pointer_hit(view,source,position).target}
 
+/// Return only the exact row under the pointer. Do not update selection or
+/// fall back to the previous selection when an accessibility lookup fails.
+pub fn folder_click_item(view:HWND,source:HWND,position:LPARAM)->Option<FolderClickItem>{
+    let hit=pointer_hit(view,source,position);
+    if hit.target!=ViewMenuTarget::Selection{return None;}
+    if let Some((list,index))=hit.list_item{
+        let mut point=POINT{x:position.0 as i16 as i32,y:(position.0>>16)as i16 as i32};
+        if !unsafe{ScreenToClient(list,&mut point)}.as_bool(){return None;}
+        let mut detail=LVHITTESTINFO{pt:point,..Default::default()};
+        unsafe{SendMessageW(list,LVM_HITTEST,None,Some(LPARAM((&mut detail as *mut LVHITTESTINFO) as isize)));};
+        if detail.flags.0&LVHT_ONITEMSTATEICON.0!=0{return None;}
+        return Some(FolderClickItem::Index(index));
+    }
+    let name=if let Some(el)=hit.automation{
+        unsafe{el.CurrentName()}.ok()?.to_string()
+    }else{unsafe{hit.object?.get_accName(&hit.child)}.ok()?.to_string()};
+    (!name.is_empty()).then_some(FolderClickItem::Label(name))
+}
+pub enum FolderClickItem{Index(i32),Label(String)}
+
 /// A delayed menu may observe selection, but must never select a new item
 /// that moved under the pointer during a refresh.
 pub(super) fn selected_at(view: HWND, position: LPARAM) -> bool {

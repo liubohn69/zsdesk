@@ -298,7 +298,8 @@ fn resolve_item(shell:&IShellView,name:&str,folder_only:bool)->Option<PathBuf> {
         // Two visible items can share a label when extensions are hidden.
         // Ambiguous labels must not preview either item.
         if matched.is_some() {return None;}
-        let attributes=unsafe {item.GetAttributes(SFGAO_FILESYSTEM|SFGAO_FOLDER)}.ok()?;
+        let attributes=unsafe {item.GetAttributes(SFGAO_FILESYSTEM|SFGAO_FOLDER|windows::Win32::System::SystemServices::SFGAO_STREAM)}.ok()?;
+        if folder_only && attributes.0&windows::Win32::System::SystemServices::SFGAO_STREAM.0!=0{return None;}
         if attributes.0&SFGAO_FILESYSTEM.0==0 || (attributes.0&SFGAO_FOLDER.0!=0)!=folder_only {return None;}
         let path=take_string(unsafe {item.GetDisplayName(SIGDN_FILESYSPATH)}.ok()?)?;
         let path=PathBuf::from(path);if !path.is_absolute() {return None;}
@@ -308,10 +309,11 @@ fn resolve_item(shell:&IShellView,name:&str,folder_only:bool)->Option<PathBuf> {
 }
 
 const MIDDLE_READY:u32=WM_APP+46;
-pub(super) struct MiddleClick{owner:HWND,worker:Option<Worker>,down:Option<POINT>,pending:Option<(Context,Instant)>,generation:u64}
+pub(super) struct MiddleClick{owner:HWND,worker:Option<Worker>,down:Option<POINT>,ctrl_down:Option<(POINT,super::pane_input::Identity,PathBuf)>,pending:Option<(Context,Instant)>,generation:u64}
 impl MiddleClick{
-    pub(super) fn new(owner:HWND)->Self{Self{owner,worker:None,down:None,pending:None,generation:0}}
+    pub(super) fn new(owner:HWND)->Self{Self{owner,worker:None,ctrl_down:None,down:None,pending:None,generation:0}}
     pub(super) fn process(&mut self,msg:&MSG,slot:&Slot)->bool{
+        if self.ctrl_click(msg,slot){return true;}
         if matches!(msg.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_KEYDOWN|WM_SYSKEYDOWN|WM_CANCELMODE|WM_CAPTURECHANGED)
             || [super::WM_SHELL_NAVIGATED,super::WM_SHELL_NAVIGATION_FAILED,super::WM_LAYOUT,WM_DPICHANGED].contains(&msg.message){
             self.generation=self.generation.wrapping_add(1);self.pending=None;self.down=None;
@@ -343,6 +345,63 @@ impl MiddleClick{
         if let Some(worker)=&self.worker{let created=Instant::now();worker.request(Request{generation:self.generation,view:context.view.0 as isize,bounds:context.bounds,point,created});self.pending=Some((context,created));}
         true
     }
+    fn ctrl_click(&mut self,msg:&MSG,slot:&Slot)->bool{
+        use windows::Win32::System::SystemServices::{MK_CONTROL,MK_SHIFT,MK_RBUTTON,MK_MBUTTON};
+        use zsdesk_windows::shell::menu::{folder_click_item,FolderClickItem};
+        if matches!(msg.message,WM_CANCELMODE|WM_CAPTURECHANGED|WM_KILLFOCUS|WM_RBUTTONDOWN|WM_MBUTTONDOWN)
+            || [super::WM_SHELL_NAVIGATED,super::WM_SHELL_NAVIGATION_FAILED,super::WM_LAYOUT,WM_DPICHANGED].contains(&msg.message){
+            self.ctrl_down=None;return false;
+        }
+        if !matches!(msg.message,WM_LBUTTONDOWN|WM_LBUTTONUP|WM_LBUTTONDBLCLK|WM_MOUSEMOVE){return false;}
+        if msg.message==WM_MOUSEMOVE {
+            if self.ctrl_down.as_ref().is_some_and(|(down,_,_)|!near(*down,msg.pt)){self.ctrl_down=None;}
+            return false;
+        }
+        let pressed=self.ctrl_down.take();
+        if msg.message==WM_LBUTTONUP && pressed.is_none(){return false;}
+        if msg.wParam.0 & MK_CONTROL.0 as usize==0 || msg.wParam.0 & (MK_SHIFT.0|MK_RBUTTON.0|MK_MBUTTON.0)as usize!=0
+            || unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_MENU.0 as i32)}<0 || super::text_input_window(msg.hwnd){return false;}
+        let Some((view,identity))=slot.try_borrow().ok().and_then(|guard|{
+            let state=guard.as_ref()?;
+            if !state.session.ui.ctrl_click_folder_tab || state.picker.is_some() || state.pending.is_some(){return None;}
+            let (view,source)=state.file_view_for_input(msg.hwnd)?;
+            if source!=state.browser_source{return None;}
+            Some((view,state.identity_for_source(source)?))
+        })else{return false;};
+        let mut pt=POINT{x:msg.lParam.0 as i16 as i32,y:(msg.lParam.0>>16)as i16 as i32};
+        if !unsafe{windows::Win32::Graphics::Gdi::ClientToScreen(msg.hwnd,&mut pt)}.as_bool(){return false;}
+        if msg.message==WM_LBUTTONUP{
+            if let Some((start,expected,path))=pressed{
+                if identity==expected && near(start,pt){
+                    super::pane_input::post(self.owner,identity,super::pane_input::Intent::FreshFolder(path));
+                }
+                return true;
+            }
+            return false;
+        }
+        let Some(snapshot)=ViewSnapshot::capture(slot)else{return false;};
+        let Some(shell)=snapshot.view(slot)else{return false;};
+        let pos=LPARAM(((pt.x as u16 as u32)|((pt.y as u16 as u32)<<16)) as isize);
+        let path=match folder_click_item(view,msg.hwnd,pos){
+            Some(FolderClickItem::Index(i))=>folder_path_at(&shell,i),
+            Some(FolderClickItem::Label(label))=>resolve_item(&shell,&label,true),
+            None=>None,
+        };
+        let Some(path)=path.filter(|_|snapshot.current(slot,false))else{return false;};
+        self.down=None;self.pending=None;
+        self.ctrl_down=Some((pt,identity,path));true
+    }
+}
+
+fn folder_path_at(shell:&IShellView,index:i32)->Option<PathBuf>{
+    use windows::Win32::System::SystemServices::SFGAO_STREAM;
+    let view:IFolderView2=shell.cast().ok()?;
+    let item:IShellItem=unsafe{view.GetItem(index)}.ok()?;
+    let required=SFGAO_FOLDER|SFGAO_FILESYSTEM;
+    let flags=unsafe{item.GetAttributes(required|SFGAO_STREAM)}.ok()?;
+    if flags.0 & required.0 != required.0 || flags.0 & SFGAO_STREAM.0 != 0{return None;}
+    let path=PathBuf::from(take_string(unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}.ok()?)?);
+    path.is_absolute().then_some(path)
 }
 
 #[cfg(test)]

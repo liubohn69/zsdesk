@@ -228,6 +228,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
             MenuItemSpec::Separator,
             entry(zsdesk_core::i18n::text("置顶常用文件夹"),"folder-pin-bar",true,ui.folder_pin_bar),
             entry(zsdesk_core::i18n::text("在列表中显示颜色标记"),"folder-color-marks",true,ui.folder_color_marks),
+            entry(zsdesk_core::i18n::text("在缩略图下显示文件夹大小"),"thumbnail-folder-sizes",true,ui.thumbnail_folder_sizes),
         ]),
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
@@ -311,6 +312,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
             entry(zsdesk_core::i18n::text("超紧凑"), "side-tabs-dense", true, ui.dense_side_tabs),
         ]),
         entry(zsdesk_core::i18n::text("复用已打开的文件夹标签"), "reuse-folder-tabs", true, ui.reuse_folder_tabs),
+        entry(zsdesk_core::i18n::text("Ctrl + 左键单击文件夹新建标签页"),"ctrl-click-folder-tab",true,ui.ctrl_click_folder_tab),
         entry(zsdesk_core::i18n::text("自动收起较少使用的标签（保留 10 个未锁定标签）"), "limit-folder-tabs", true, ui.limit_folder_tabs),
         entry(zsdesk_core::i18n::text("恢复侧边标签宽度"), "side-tabs-width-reset", ui.tab_placement != TabPlacement::Top, false),
         MenuItemSpec::Separator,
@@ -496,6 +498,8 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "media-resolution"=>ui.media_resolution=!ui.media_resolution,
         "folder-pin-bar"=>ui.folder_pin_bar=!ui.folder_pin_bar,
         "folder-color-marks"=>ui.folder_color_marks=!ui.folder_color_marks,
+        "thumbnail-folder-sizes"=>ui.thumbnail_folder_sizes=!ui.thumbnail_folder_sizes,
+        "ctrl-click-folder-tab"=>ui.ctrl_click_folder_tab=!ui.ctrl_click_folder_tab,
         "fast-move"=>ui.fast_move=!ui.fast_move,
         "fast-delete"=>ui.fast_delete=!ui.fast_delete,
         "side-tabs-width-reset"=>ui.side_tabs_width=210,
@@ -921,7 +925,7 @@ mod tests {
         assert!(!ui.quick_sort_bar&&!ui.media_resolution&&!ui.folder_pin_bar&&!ui.folder_color_marks);
         let baseline=ui.clone();
         let all=nested_ids(&interface_settings_menu(&ui));
-        for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks"]{
+        for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks","thumbnail-folder-sizes","ctrl-click-folder-tab"]{
             assert!(all.contains(&id.to_owned()));
             assert!(apply_interface_setting(&mut ui,id));
             assert!(apply_interface_setting(&mut ui,id));

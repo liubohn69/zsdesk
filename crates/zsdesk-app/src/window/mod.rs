@@ -50,6 +50,7 @@ mod mouse_gestures;
 mod wheel_input;
 mod side_tabs;
 mod folder_sizes;
+mod thumbnail_sizes;
 pub(crate) mod space_audit;
 mod view_memory;
 mod shell_registration;
@@ -1813,6 +1814,10 @@ impl WindowState {
                 }
                 if wp.0 == TIMER_STATUS { self.refresh_sort_buttons();self.update_shell_registry();self.refresh_status();self.poll_empty_bins();self.poll_search_settings();self.poll_pane_searches();self.poll_folder_sizes(); }
                 if wp.0 == TIMER_FOLDER_SIZES{self.poll_folder_sizes_inner();}
+                if wp.0==column_browser::RELOAD{
+                    let _=unsafe{KillTimer(Some(self.hwnd),column_browser::RELOAD)};
+                    if self.columns.active && self.pending.is_none(){self.columns.invalidate();self.refresh_parent_column();}
+                }
                 if wp.0 == TIMER_SEARCH { let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_SEARCH) }; unsafe { self.live_search(); } }
                 if wp.0 == TIMER_FAST_SEARCH { let _=unsafe{KillTimer(Some(self.hwnd),TIMER_FAST_SEARCH)};self.poll_pane_searches(); }
                 if wp.0 == TIMER_MESSAGE {
@@ -1878,11 +1883,6 @@ impl WindowState {
             column_browser::CHANGED => {
                 let _=zsdesk_windows::shell::notify::read_change(wp,lp);
                 if self.columns.active{unsafe{SetTimer(Some(self.hwnd),column_browser::RELOAD,180,None);}}
-                return Some(LRESULT(0));
-            }
-            WM_TIMER if wp.0==column_browser::RELOAD=>{
-                let _=unsafe{KillTimer(Some(self.hwnd),column_browser::RELOAD)};
-                if self.columns.active && self.pending.is_none(){self.columns.invalidate();self.refresh_parent_column();}
                 return Some(LRESULT(0));
             }
             column_browser::READY => { self.column_results(); return Some(LRESULT(0)); }
@@ -2100,18 +2100,22 @@ fn accelerator_table() -> Vec<ACCEL> {
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, parent: usize) -> LRESULT {
-    if id==ID_ADDRESS {
+    if matches!(id,ID_ADDRESS|ID_SEARCH|ID_BOOKMARK_RENAME) {
         if (msg == WM_PAINT || (msg == WM_PRINTCLIENT && wp.0 != 0))
             && address_input::paint_selection(hwnd, HWND(parent as *mut _), msg, wp) {
             return LRESULT(0);
         }
-        if msg == EM_SETSEL || msg == WM_SETFOCUS || msg == WM_LBUTTONUP
+        if msg == EM_SETSEL || (msg == WM_SETFOCUS && id!=ID_SEARCH) || msg == WM_LBUTTONUP
+            || (id!=ID_ADDRESS && matches!(msg,WM_KILLFOCUS|WM_SETTEXT|WM_PASTE|WM_CUT|WM_CLEAR|WM_IME_ENDCOMPOSITION))
+            || (msg==WM_CHAR && wp.0>=32 && !edit_composing(hwnd))
             || (msg == WM_MOUSEMOVE && wp.0 & 1 != 0) || (msg == WM_KEYUP && unsafe { GetFocus() } == hwnd)
         {
             let result = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             return result;
         }
+    }
+    if id==ID_ADDRESS {
         if msg==WM_GETDLGCODE && wp.0==VK_RETURN.0 as usize {
             return LRESULT(unsafe{DefSubclassProc(hwnd,msg,wp,lp)}.0 | DLGC_WANTMESSAGE as isize);
         }
@@ -2123,7 +2127,12 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg==WM_KILLFOCUS && id==ID_ADDRESS {post(HWND(parent as *mut _),WM_ACTION,ACTION_END_ADDRESS_EDIT,0);}
     // A focus notification is not an explicit Ctrl+F command. It may be
     // delivered after the user has already clicked a file or an upload button.
-    if msg==WM_SETFOCUS && id==ID_SEARCH {post(HWND(parent as *mut _), WM_ACTION, ACTION_SEARCH_FOCUSED, 0);}
+    if msg==WM_SETFOCUS && id==ID_SEARCH {
+        post(HWND(parent as *mut _),WM_ACTION,ACTION_SEARCH_FOCUSED,0);
+        let result=unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
+        let _=unsafe{InvalidateRect(Some(hwnd),None,false)};
+        return result;
+    }
     if msg == WM_KEYDOWN && wp.0 == VK_A.0 as usize && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
         && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 {
         unsafe { SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
@@ -2151,7 +2160,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
-fn edit_composing(hwnd:HWND)->bool{
+pub(crate) fn edit_composing(hwnd:HWND)->bool{
     use windows::Win32::UI::Input::Ime::{ImmGetContext,ImmReleaseContext,ImmGetCompositionStringW,GCS_COMPSTR};
     let context=unsafe{ImmGetContext(hwnd)};
     if context.0.is_null(){return false;}

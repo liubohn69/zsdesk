@@ -400,6 +400,7 @@ impl WindowState {
             unsafe{SetTimer(Some(self.hwnd),TIMER_SHELL_HEADER,160,None);}
             self.schedule_name_fit();
             self.sync_organizer();
+            if self.session.ui.thumbnail_folder_sizes {unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}}
         }
         unsafe {self.rebuild_tabs();}
         if self.queued.is_none() {

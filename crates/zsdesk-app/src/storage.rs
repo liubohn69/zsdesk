@@ -204,6 +204,8 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.media_resolution=saved.ui.media_resolution;
         next.ui.folder_pin_bar=saved.ui.folder_pin_bar;
         next.ui.folder_color_marks=saved.ui.folder_color_marks;
+        next.ui.thumbnail_folder_sizes=saved.ui.thumbnail_folder_sizes;
+        next.ui.ctrl_click_folder_tab=saved.ui.ctrl_click_folder_tab;
         next.ui.pinned_folders.clone_from(&saved.ui.pinned_folders);
         next.ui.fast_move=saved.ui.fast_move;
         next.ui.fast_delete=saved.ui.fast_delete;

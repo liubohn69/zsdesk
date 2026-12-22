@@ -1,4 +1,6 @@
 {
+  "在缩略图下显示文件夹大小": "Show folder sizes below thumbnails",
+  "Ctrl + 左键单击文件夹新建标签页": "Ctrl + left-click a folder to open a new tab",
   "扩展应用缓存和旧日志": "Additional app caches and old logs",
   "查看清理规则…": "View cleanup rules…",
   "规则已更新，重新扫描后生效": "Rules updated. Rescan to apply.",

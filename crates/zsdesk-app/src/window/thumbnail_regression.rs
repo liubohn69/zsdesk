@@ -94,7 +94,13 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     let mut session=storage::default_session();session.tabs=vec![ExplorerTab::new(1,ShellLocation::Path(folder.into()))];session.next_id=2;
     session.ui.appearance.color_scheme=if dark{ColorScheme::Dark}else{ColorScheme::Light};session.ui.appearance.backdrop=BackdropStyle::Solid;
     if marked {
+        // Ensure nested contents and an independently formatted caption
+        // can coexist. The test directory contains only generated media.
+        let sample=folder.join("03-folder-cyan").join("subfolder");
+        fs::create_dir_all(&sample)?;
+        fs::write(sample.join("size.bin"),vec![0u8;1_572_864])?;
         session.ui.folder_color_marks=true;
+        session.ui.thumbnail_folder_sizes=true;
         session.ui.file_colors.insert(folder.join("03-folder-cyan"),5);
         session.ui.file_colors.insert(folder.join("04-folder-green"),4);
     }
@@ -137,6 +143,17 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     set_mode(FVM_ICON.0,icon)?;
     {slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_checkboxes(false)?;}
     let shell=current()?;let view:IFolderView2=shell.cast()?;
+    if marked{
+        let until=Instant::now()+Duration::from_secs(12);
+        loop{
+            pump(50);
+            let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();
+            state.poll_folder_sizes_inner();
+            if matches!(state.folder_sizes.status(),folder_sizes::Status::Ready{known:2,unknown:0,..}){break;}
+            ensure!(Instant::now()<until,"folder caption scan: {:?} mode={:?}",state.folder_sizes.status(),state.browser.as_ref().unwrap().view_mode());
+        }
+        slot.borrow().as_ref().unwrap().folder_sizes.captions.painted.set(0);
+    }
     let deadline=Instant::now()+Duration::from_secs(15);
     let(width,height,pixels,cyan,green)=loop{
         pump(100);let(width,height,pixels)=capture(&shell)?;let(cyan,green)=markers(&pixels);
@@ -149,6 +166,16 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     for pixel in pixels.chunks_exact(4){*colors.entry([pixel[0],pixel[1],pixel[2]]).or_default()+=1;}
     let(background,background_pixels)=colors.into_iter().max_by_key(|(_,count)|*count).context("native background pixels")?;
     let image=output.join(format!("{}-{icon}.png",if dark{"dark"}else{"light"}));png(factory,&image,width,height,&pixels)?;
+    if marked{
+        let drawn=slot.borrow().as_ref().unwrap().folder_sizes.captions.painted.get();
+        ensure!(drawn>=2,"native thumbnail caption not painted");
+        let state=slot.borrow();
+        let sizes=&state.as_ref().unwrap().folder_sizes.captions;
+        let caption=sizes.get(&folder.join("03-folder-cyan").to_string_lossy().to_lowercase()).context("missing caption value")?;
+        ensure!(String::from_utf16_lossy(&caption)=="1.50 MB","nested total missing or inaccurate");
+        ensure!(sizes.get(&folder.join("01-cyan.png").to_string_lossy().to_lowercase()).is_none(),"file got a folder caption");
+        println!("Icon captions painted={drawn}, dark={dark}");
+    }
     let mut bounds=RECT::default();unsafe{GetWindowRect(owner.0,&mut bounds)}?;
     ensure!(bounds.left>screen_right&&bounds.top>screen_bottom,"test window entered the visible desktop");
     ensure!(background_pixels>(width*height/4)as usize&&background.iter().all(|color|if dark{*color<=80}else{*color>=200}),"native view did not adopt requested light/dark background: {background:?}");

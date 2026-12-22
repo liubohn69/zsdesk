@@ -515,6 +515,13 @@ fn fence_mouse_activation(event: u32) -> LRESULT {
 unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLOSE { return LRESULT(0); }
     if msg==WM_NCDESTROY{
+        let editor=unsafe{RemovePropW(hwnd,RENAME_EDITOR)}.unwrap_or_default();
+        if !editor.is_invalid(){
+            let edit=HWND(editor.0);
+            if unsafe{GetWindowThreadProcessId(edit,None)}==unsafe{windows::Win32::System::Threading::GetCurrentThreadId()}{
+                let _=unsafe{DestroyWindow(edit)};
+            }
+        }
         schedule_view_check(HWND(HOST_HWND.with(Cell::get) as *mut _));
         zsdesk_windows::shell::file_dialogs::release(hwnd);
         FENCE_PRESS.with(|map|map.borrow_mut().remove(&(hwnd.0 as isize)));
@@ -647,7 +654,10 @@ unsafe extern "system" fn fence_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         WM_RENAME_DONE => {
-            if let Some(a) = with_host(|h| h.finish_rename(id, wp.0 != 0)) { run_after(a); }
+            if let Some(a)=with_host(|h|{
+                let current=h.win_index(id).and_then(|i|h.fences[i].rename.as_ref()).map(|(edit,_)|edit.0 as isize);
+                if lp.0!=0 && current==Some(lp.0){h.finish_rename(id,wp.0!=0)}else{After::Nothing}
+            }){run_after(a);}
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return fence_mouse_activation(((lp.0 as usize >> 16) & 0xffff) as u32),
@@ -1417,13 +1427,56 @@ fn process_mouse_input(){
 
 // ---- rename edit -------------------------------------------------------------------
 
-pub(super) fn prepare_rename_edit(edit: HWND, owner: HWND, dpi: u32) {
+const RENAME_EDITOR:PCWSTR=w!("ZSDesk.FenceRename");
+const RENAME_IME:PCWSTR=w!("ZSDesk.FenceRenameIme");
+
+fn rename_selection_end(text:&str,select_stem:bool)->usize{
+    let part=if select_stem{
+        text.rsplit_once('.').filter(|(stem,ext)|!stem.is_empty()&&!ext.is_empty()).map_or(text,|(stem,_)|stem)
+    }else{text};
+    part.encode_utf16().count()
+}
+
+fn create_rename_edit(host:HWND,owner:HWND,dpi:u32,rect:zsdesk_ui::chrome::Rect,text:&str,multiline:bool,end:usize)->Option<HWND>{
+    use windows::Win32::{Graphics::Gdi::ClientToScreen,UI::{Controls::EM_SETSEL,Input::KeyboardAndMouse::SetFocus}};
+    let mut point=POINT{x:rect.x,y:rect.y};
+    if !unsafe{ClientToScreen(owner,&mut point)}.as_bool(){return None;}
+    let mut frame=windows::Win32::Foundation::RECT::default();
+    unsafe{GetWindowRect(owner,&mut frame)}.ok()?;
+    let scale=|v|zsdesk_ui::chrome::scale(v,dpi.max(96));
+    let width=rect.width.max(scale(64)).min((frame.right-frame.left).max(1));
+    let height=rect.height.max(scale(if multiline{44}else{25}));
+    let x=point.x.clamp(frame.left,(frame.right-width).max(frame.left));
+    let y=point.y.clamp(frame.top,(frame.bottom-height).max(frame.top));
+    let style=if multiline{ES_MULTILINE|ES_CENTER|ES_AUTOVSCROLL}else{ES_AUTOHSCROLL};
+    let text=wide(text);
+    let edit=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,w!("EDIT"),PCWSTR(text.as_ptr()),WS_POPUP|WS_BORDER|WINDOW_STYLE(style as u32),
+        x,y,width,height,Some(host),None,None,None)}.ok()?;
+    if !prepare_rename_edit(edit,owner,dpi) || unsafe{SetPropW(owner,RENAME_EDITOR,Some(HANDLE(edit.0)))}.is_err(){
+        let _=unsafe{DestroyWindow(edit)};return None;
+    }
+    unsafe{
+        SendMessageW(edit,EM_SETSEL,Some(WPARAM(0)),Some(LPARAM(end as isize)));
+        let _=ShowWindow(edit,SW_SHOW);
+        let _=SetFocus(Some(edit));
+        if !IsWindowVisible(edit).as_bool() || windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()!=edit{
+            let _=DestroyWindow(edit);return None;
+        }
+    }
+    Some(edit)
+}
+
+fn prepare_rename_edit(edit: HWND, owner: HWND, dpi: u32)->bool {
     let mut metrics = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
     let _ = unsafe { SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, metrics.cbSize, Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()), 0, dpi) };
     let font = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
     unsafe {
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        let _ = SetWindowSubclass(edit, Some(rename_proc), owner.0 as usize, font.0 as usize);
+        if !SetWindowSubclass(edit, Some(rename_proc), owner.0 as usize, font.0 as usize).as_bool(){
+            if !font.is_invalid(){let _=DeleteObject(font.into());}
+            return false;
+        }
+        true
     }
 }
 
@@ -1436,13 +1489,26 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe { SendMessageW(hwnd, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
             return LRESULT(0);
         }
-        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize => { let _ = unsafe { PostMessageW(Some(owner), WM_RENAME_DONE, WPARAM(1), LPARAM(0)) }; return LRESULT(0); }
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => { let _ = unsafe { PostMessageW(Some(owner), WM_RENAME_DONE, WPARAM(0), LPARAM(0)) }; return LRESULT(0); }
-        WM_CHAR if wp.0 == 0x01 || wp.0 == 0x0D || wp.0 == 0x1B => return LRESULT(0),
-        WM_KILLFOCUS => { let _ = unsafe { PostMessageW(Some(owner), WM_RENAME_DONE, WPARAM(1), LPARAM(0)) }; }
+        WM_IME_STARTCOMPOSITION=>{let _=unsafe{SetPropW(hwnd,RENAME_IME,Some(HANDLE(1usize as *mut _)))};}
+        WM_IME_ENDCOMPOSITION=>{let _=unsafe{RemovePropW(hwnd,RENAME_IME)};}
+        WM_KEYDOWN if wp.0==VK_RETURN.0 as usize || wp.0==VK_ESCAPE.0 as usize=>{
+            if !unsafe{GetPropW(hwnd,RENAME_IME)}.is_invalid() || crate::window::edit_composing(hwnd){
+                return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};
+            }
+            let commit=wp.0==VK_RETURN.0 as usize;
+            let _=unsafe{PostMessageW(Some(owner),WM_RENAME_DONE,WPARAM(commit as usize),LPARAM(hwnd.0 as isize))};
+            return LRESULT(0);
+        }
+        WM_CHAR if matches!(wp.0,1|13|27)=>return LRESULT(0),
+        WM_KILLFOCUS|WM_CLOSE=>{
+            let _=unsafe{PostMessageW(Some(owner),WM_RENAME_DONE,WPARAM(usize::from(msg==WM_KILLFOCUS)),LPARAM(hwnd.0 as isize))};
+            if msg==WM_CLOSE{return LRESULT(0);}
+        }
         WM_NCDESTROY => unsafe {
+            if GetPropW(owner,RENAME_EDITOR).0==hwnd.0 {let _=RemovePropW(owner,RENAME_EDITOR);}
+            let _=RemovePropW(hwnd,RENAME_IME);
             let _ = RemoveWindowSubclass(hwnd, Some(rename_proc), owner.0 as usize);
-            let _ = DeleteObject(HFONT(font as *mut _).into());
+            if font!=0{let _ = DeleteObject(HFONT(font as *mut _).into());}
         },
         _ => {}
     }

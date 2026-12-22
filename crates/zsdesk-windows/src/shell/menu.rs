@@ -79,7 +79,7 @@ mod drawn_menu;
 pub use drawn_menu::{paint_command_icon,paint_custom_command_icon};
 #[path="menu_target.rs"]
 mod menu_target;
-pub use menu_target::ViewMenuTarget;
+pub use menu_target::{ViewMenuTarget,FolderClickItem,folder_click_item};
 pub fn selected_view_item_at(view: HWND, position: LPARAM) -> bool {
     menu_target::selected_at(view, position)
 }

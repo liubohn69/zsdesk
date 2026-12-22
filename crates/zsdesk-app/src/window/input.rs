@@ -621,7 +621,9 @@ impl WindowState {
         let Some(choice) = choice else { return };
         if let Some(browser) = &self.browser {
             if let Err(err) = browser.set_view_mode(choice.mode, choice.icon_size) { self.show_message(zsdesk_core::tr_format!("视图切换失败：{err}", err=err)); }
-            else { unsafe { self.capture_active(); } self.save(); self.schedule_name_fit(); }
+            else { unsafe { self.capture_active(); } self.save(); self.schedule_name_fit();
+                if self.session.ui.thumbnail_folder_sizes{unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,80,None);}}
+            }
         }
         self.refresh_status();
     }
@@ -1142,7 +1144,9 @@ impl WindowState {
     }
     pub(super) fn sync_tree_input(&mut self, ui: &zsdesk_core::model::explorer::ExplorerUi) {
         self.sync_size_unit(ui.file_size_unit);
-        let refresh=self.session.ui.folder_color_marks!=ui.folder_color_marks;
+        let sizes_changed=self.session.ui.thumbnail_folder_sizes!=ui.thumbnail_folder_sizes;
+        let refresh=self.session.ui.folder_color_marks!=ui.folder_color_marks||sizes_changed;
+        if sizes_changed{self.cancel_folder_sizes();}
         let changed=refresh||self.session.ui.folder_pin_bar!=ui.folder_pin_bar
             ||self.session.ui.quick_sort_bar!=ui.quick_sort_bar||self.session.ui.media_resolution!=ui.media_resolution
             ||self.session.ui.pinned_folders!=ui.pinned_folders||self.session.ui.file_colors!=ui.file_colors
@@ -1169,6 +1173,8 @@ impl WindowState {
         old.media_resolution=ui.media_resolution;
         old.folder_pin_bar=ui.folder_pin_bar;
         old.folder_color_marks=ui.folder_color_marks;
+        old.thumbnail_folder_sizes=ui.thumbnail_folder_sizes;
+        old.ctrl_click_folder_tab=ui.ctrl_click_folder_tab;
         old.hide_file_colors=ui.hide_file_colors;
         old.file_colors.clone_from(&ui.file_colors);
         old.pinned_folders.clone_from(&ui.pinned_folders);
@@ -1190,7 +1196,7 @@ impl WindowState {
         if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
             "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab"|
             "reuse-folder-tabs"|"limit-folder-tabs"|"auto-name-width"|"fast-move"|"fast-delete"|
-            "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks")
+            "quick-sort-bar"|"media-resolution"|"folder-pin-bar"|"folder-color-marks"|"thumbnail-folder-sizes"|"ctrl-click-folder-tab")
             || id.starts_with("navigation-this-pc-") || id.starts_with("navigation-spacing-")
             || id.starts_with("navigation-style-") || id.starts_with("open-in-tab-") || id == "open-folders-new-tab" {
             let system_expand = self.navigation_auto_expand();

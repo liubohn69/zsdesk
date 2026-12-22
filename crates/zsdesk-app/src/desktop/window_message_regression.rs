@@ -6,6 +6,7 @@ use zsdesk_core::model::desktop::{DesktopConfig,Fence,FenceSource,FenceView,Plac
 use windows::Win32::UI::{Input::KeyboardAndMouse::{GetCapture,SetCapture,ReleaseCapture,VK_HOME,VK_DOWN},Shell::{NIN_SELECT,NINF_KEY}};
 #[link(name="user32")]unsafe extern "system"{
     fn CreateDesktopW(name:*const u16,device:*const u16,mode:*const c_void,flags:u32,access:u32,attributes:*const c_void)->*mut c_void;
+    fn OpenDesktopW(name:*const u16,flags:u32,inherit:i32,access:u32)->*mut c_void;
     fn SetThreadDesktop(desktop:*mut c_void)->i32;
     fn CloseDesktop(desktop:*mut c_void)->i32;
     fn CreateWindowStationW(name:*const u16,flags:u32,access:u32,security:*const c_void)->*mut c_void;
@@ -31,14 +32,17 @@ fn owned_host(root:&Path)->Result<OwnedHost>{
     let instance=HINSTANCE(unsafe{GetModuleHandleW(None)?}.0);let host_class=w!("ZSDesk.Native.WindowMessageHost");let fence_class=w!("ZSDesk.Native.WindowMessageFence");
     unsafe{RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(host_proc),lpszClassName:host_class,..Default::default()});
         RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(fence_proc),lpszClassName:fence_class,..Default::default()});}
-    let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,host_class,w!("Message protocol test"),WS_POPUP,0,0,0,0,None,None,Some(instance),None)}?;
+    let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,host_class,w!("Message protocol test"),WS_POPUP,0,0,1000,760,None,None,Some(instance),None)}?;
+    // The production fences are child windows. Use a private parent so
+    // movement converts screen coordinates in exactly the same way.
+    unsafe{let _=ShowWindow(hwnd,SW_SHOWNOACTIVATE);}
     let mut owned=OwnedHost{hwnd,windows:Vec::new()};
     let mut config=DesktopConfig::default();config.settings.hide_tray=true;config.settings.double_click_toggle=false;config.settings.organize=false;config.settings.icons_hidden_by_zsdesk=false;
     for id in 1..=2{let mut fence=Fence::new(id,format!("Fence {id}"),FenceSource::Folder{root:root.into()},Placement{monitor:String::new(),x:50+id as i32*50,y:60,width:320,height:240});fence.view=FenceView::List;config.fences.push(fence);}
     config.next_id=3;
     let gfx=Gfx::new("Segoe UI")?;let mut host=DesktopHost::new(hwnd,root.join("profile/desktop-fences.json"),root.join("profile/explorer-session.json"),config,gfx);
     for id in 1..=2{
-        let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED,fence_class,w!("Owned capture test"),WS_POPUP,50+id as i32*50,60,320,240,None,None,Some(instance),None)}?;
+        let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED,fence_class,w!("Owned capture test"),WS_CHILD|WS_CLIPSIBLINGS,50+id as i32*50,60,320,240,Some(hwnd),None,Some(instance),None)}?;
         owned.windows.push(window);unsafe{SetWindowLongPtrW(window,GWLP_USERDATA,id as isize);let _=ShowWindow(window,SW_SHOWNOACTIVATE);}
         let mut fence=fence::FenceWin::new(id);fence.hwnd=window;fence.selection.insert("retained-selection".into());host.fences.push(fence);
     }
@@ -162,18 +166,104 @@ fn management(host:&OwnedHost)->Result<serde_json::Value>{
     Ok(serde_json::json!({"real_management_popup":true,"string_command_dispatched":"lock","keyboard_steps_from_first":steps,"selected_item_submenu":true,
         "folder_system_menu_explicit":true,"shell_worker_started":false,"production_profile_modified":false}))
 }
+fn verify_rename(root:&Path,host:&OwnedHost)->Result<()>{
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows::Win32::Graphics::Gdi::GdiFlush;
+    let current=||with_host(|h|h.fences[0].rename.as_ref().map(|v|v.0)).flatten();
+    let start=|target|->Result<HWND>{
+        with_host(|h|h.begin_rename(1,target));
+        let edit=current().context("no visible rename editor")?;
+        ensure!(unsafe{IsWindowVisible(edit)}.as_bool() && unsafe{GetFocus()}==edit,"rename focus missing");
+        ensure!((unsafe{GetWindowLongW(edit,GWL_STYLE)}as u32 & WS_CHILD.0)==0,"edit was a child of a layered window");
+        Ok(edit)
+    };
+    let check=|edit:HWND,value:&str|->Result<()>{
+        unsafe{SetWindowTextW(edit,PCWSTR(wide(value).as_ptr()))?;}
+        let mut r=windows::Win32::Foundation::RECT::default();unsafe{GetClientRect(edit,&mut r)?;}
+        let dib=zsdesk_windows::gfx::Surface::new(r.right,r.bottom).context("edit bitmap")?;
+        unsafe{
+            SendMessageW(edit,WM_PRINTCLIENT,Some(WPARAM(dib.dc.0 as usize)),Some(LPARAM((PRF_CLIENT|PRF_ERASEBKGND)as isize)));
+            let _=GdiFlush();
+        }
+        let data=unsafe{std::slice::from_raw_parts(dib.bits,dib.pixel_bytes()as usize)};
+        let mut dark=0;let mut light=0;
+        for p in data.chunks_exact(4){if p[..3].iter().all(|x|*x<100){dark+=1;}if p[..3].iter().all(|x|*x>170){light+=1;}}
+        ensure!(dark>8&&light>8&&window_text(edit)==value,"invisible edit: dark={dark}, light={light}");Ok(())
+    };
+    let original=start(fence::RenameTarget::Title)?;
+    check(original,"项目名称 ABC")?;
+    unsafe{SendMessageW(original,WM_IME_STARTCOMPOSITION,None,None);
+        SendMessageW(original,WM_KEYDOWN,Some(WPARAM(VK_RETURN.0 as usize)),None);
+        SendMessageW(original,WM_IME_ENDCOMPOSITION,None,None);}
+    pump(15);ensure!(current()==Some(original),"IME committed the editor early");
+    unsafe{SendMessageW(original,WM_KEYDOWN,Some(WPARAM(VK_RETURN.0 as usize)),None);}
+    pump(30);
+    ensure!(current().is_none()&&with_host(|h|h.config.fence(1).unwrap().title.clone()).as_deref()==Some("项目名称 ABC"),"title not committed");
+    let next=start(fence::RenameTarget::Title)?;
+    check(next,"取消编辑")?;
+    unsafe{SendMessageW(host.windows[0],WM_RENAME_DONE,Some(WPARAM(1)),Some(LPARAM(original.0 as isize)));}
+    ensure!(current()==Some(next),"stale completion closed the next edit");
+    unsafe{SendMessageW(next,WM_KEYDOWN,Some(WPARAM(VK_ESCAPE.0 as usize)),None);}
+    pump(25);ensure!(current().is_none()&&with_host(|h|h.config.fence(1).unwrap().title.clone()).as_deref()==Some("项目名称 ABC"),"Escape accepted name");
+    let item=root.join("模型.v2");fs::create_dir_all(&item)?;
+    let entry=desktop::entry_from_parsing_name(&item.to_string_lossy()).context("fixture PIDL")?;
+    let key=entry.key.clone();
+    with_host(|h|{h.config.fence_mut(1).unwrap().view=FenceView::Icons;h.fences[0].entries=vec![entry];});
+    let edit=start(fence::RenameTarget::Item(key))?;
+    let selected=unsafe{SendMessageW(edit,windows::Win32::UI::Controls::EM_GETSEL,None,None)}.0;
+    ensure!((selected>>16)as usize==window_text(edit).encode_utf16().count(),"folder suffix incorrectly excluded");
+    check(edit,"素材.v3")?;
+    unsafe{SendMessageW(edit,WM_KEYDOWN,Some(WPARAM(VK_RETURN.0 as usize)),None);}
+    pump(120);
+    ensure!(root.join("素材.v3").is_dir()&&!item.exists(),"Shell rename did not complete");
+    with_host(|h|{h.config.fence_mut(1).unwrap().view=FenceView::List;h.fences[0].entries.clear();h.fences[0].selection=std::collections::HashSet::from(["retained-selection".to_owned()]);});
+    println!("Visible title and item rename, Chinese IME, Enter/Escape, stale completion and dotted folder passed");
+    Ok(())
+}
+
 fn exercise(root:&Path)->Result<serde_json::Value>{
     unsafe{OleInitialize(None)?;}let _apartment=Apartment;let host=owned_host(root)?;
     let pointer=captures(&host)?;let placement=placement(&host)?;let tray=tray(&host)?;let management=management(&host)?;drop(host);pump(30);
+    let rename_dir=root.join("rename");fs::create_dir_all(&rename_dir)?;
+    let host=owned_host(&rename_dir)?;
+    verify_rename(&rename_dir,&host)?;drop(host);pump(30);
     Ok(serde_json::json!({"pointer":pointer,"placement":placement,"tray":tray,"management":management,"desktop_start_called":false,"notification_area_modified":false}))
 }
+// Shell and TSF may create apartment workers attached to the desktop after
+// the test thread exits. Give them a dedicated process so closure is verifiable.
+#[test]
+#[ignore="Only started by the private fence integration test"]
+fn fence_rename_helper_entry()->Result<()>{
+    let parent=std::env::var("ZSDESK_FENCE_TEST_OWNER")?.parse::<u32>()?;
+    let name=wide(&format!("ZSDesk.WindowRules.{parent}"));
+    let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("missing test output")?).join("desktop-window-rules");
+    ensure!(root.is_absolute()&&root.is_dir(),"invalid fence fixture");
+    let desktop=unsafe{OpenDesktopW(name.as_ptr(),0,0,0x000f00ff)};
+    ensure!(!desktop.is_null() && unsafe{SetThreadDesktop(desktop)}!=0,"private desktop unavailable");
+    let report=exercise(&root)?;
+    fs::write(root.join("exercise.json"),serde_json::to_vec(&report)?)?;
+    Ok(())
+}
+
 #[test]
 #[ignore="Owned-window tray/capture message regression on a private desktop; requires ZSDESK_NATIVE_TEST_OUTPUT"]
 fn native_fence_capture_and_tray_message_protocol()->Result<()>{
     let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("output")?).join("desktop-window-rules");ensure!(root.is_absolute(),"absolute output required");fs::create_dir_all(&root)?;
-    let before=unsafe{GetForegroundWindow()};let name=wide(&format!("ZSDesk.WindowRules.{}",std::process::id()));let desktop=unsafe{CreateDesktopW(name.as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};ensure!(!desktop.is_null(),"CreateDesktop failed");let raw=desktop as usize;let output=root.clone();
-    let result=thread::spawn(move||->Result<serde_json::Value>{ensure!(unsafe{SetThreadDesktop(raw as*mut c_void)}!=0,"SetThreadDesktop failed");exercise(&output)}).join().map_err(|_|anyhow::anyhow!("window message test panicked")).and_then(|value|value);
-    let closed=unsafe{CloseDesktop(desktop)}!=0;let current=unsafe{GetForegroundWindow()};let mut process=0;unsafe{GetWindowThreadProcessId(current,Some(&mut process));}let isolated=process!=std::process::id();
+    use std::os::windows::process::CommandExt;
+    let before=unsafe{GetForegroundWindow()};
+    let name=wide(&format!("ZSDesk.WindowRules.{}",std::process::id()));
+    let desktop=unsafe{CreateDesktopW(name.as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};
+    ensure!(!desktop.is_null(),"CreateDesktop failed");
+    let child=std::process::Command::new(std::env::current_exe()?)
+        .args(["fence_rename_helper_entry","--ignored","--nocapture","--test-threads=1"])
+        .env("ZSDESK_FENCE_TEST_OWNER",std::process::id().to_string())
+        .creation_flags(windows::Win32::System::Threading::DETACHED_PROCESS.0).output();
+    let closed=unsafe{CloseDesktop(desktop)}!=0;
+    let child=child?;
+    println!("{}",String::from_utf8_lossy(&child.stdout));
+    ensure!(child.status.success(),"fence helper failed: {}",String::from_utf8_lossy(&child.stderr));
+    let result=serde_json::from_slice::<serde_json::Value>(&fs::read(root.join("exercise.json"))?);
+    let current=unsafe{GetForegroundWindow()};let mut process=0;unsafe{GetWindowThreadProcessId(current,Some(&mut process));}let isolated=process!=std::process::id();
     let report=serde_json::json!({"state":if result.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":result.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"foreground_unchanged":before==current,"test_did_not_activate":isolated});
     fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");result?;ensure!(closed&&isolated,"desktop cleanup/focus failed");Ok(())
 }

@@ -526,6 +526,8 @@ pub struct ExplorerUi {
     pub media_resolution: bool,
     pub folder_pin_bar: bool,
     pub folder_color_marks: bool,
+    pub thumbnail_folder_sizes: bool,
+    pub ctrl_click_folder_tab: bool,
     pub pinned_folders: Vec<PathBuf>,
     pub fast_move: bool,
     pub fast_delete: bool,
@@ -651,7 +653,7 @@ fn new_tab_defaults_migrate_from_one_flag_and_round_trip_mixed_sources() {
 
 impl Default for ExplorerUi {
     fn default() -> Self {
-        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,pinned_folders:Vec::new(),fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
+        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,thumbnail_folder_sizes:false,ctrl_click_folder_tab:false,pinned_folders:Vec::new(),fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, open_folders_in_new_tab:false, new_tab_sources:None,
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             confirm_close_tab:false, confirm_close_window:false,
@@ -1050,7 +1052,7 @@ mod tests {
         assert!(!ui.space_preview && !ui.hover_preview && ui.navigation_auto_expand.is_none());
         assert_eq!(ui.appearance, AppearancePreferences::default());
         assert_eq!(ui.search_backend, SearchBackendPreference::NativeNtfs);
-        assert!(!ui.dual_pane && !ui.everything_folder_sizes);
+        assert!(!ui.dual_pane && !ui.everything_folder_sizes && !ui.thumbnail_folder_sizes && !ui.ctrl_click_folder_tab);
         assert!(ui.close_window_on_last_tab && ui.show_tab_count);
         assert!(ui.navigation_show_recycle_bin && ui.navigation_show_network);
         assert_eq!(ui.navigation_expand_this_pc,None);
