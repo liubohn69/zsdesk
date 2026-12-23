@@ -148,6 +148,10 @@ impl FolderSizes{
     }}
     pub(super) fn invalidate(&mut self){if self.view.is_some(){self.dirty=Some(Instant::now());self.blocked=false;self.retry_after=None;}}
     fn stop_work(&mut self){
+        self.reset_work();
+        self.captions.clear();
+    }
+    fn reset_work(&mut self){
         self.generation=self.generation.wrapping_add(1);if let Some(worker)=&self.worker{worker.cancel(self.generation);}
         self.pending=false;self.gather=None;self.order_dirty=false;self.last_order=None;
         if let Some(folder)=self.view.as_ref().and_then(|view|view.cast::<IFolderView2>().ok()){
@@ -155,7 +159,7 @@ impl FolderSizes{
         }
         self.rows=Arc::new(Vec::new());self.originals=Vec::new();
         #[cfg(test)]{self.values=Vec::new();}
-        self.known=0;self.done=0;self.skipped=0;self.captions.clear();
+        self.known=0;self.done=0;self.skipped=0;
     }
     pub(super) fn cancel(&mut self){
         self.stop_work();self.notify=None;self.watch=None;self.columns=None;self.view=None;self.location=None;self.profile=None;self.count=None;
@@ -200,7 +204,10 @@ impl FolderSizes{
         if self.dirty.is_some_and(|changed|changed.elapsed()<Duration::from_millis(250)){return None;}
         let refresh=self.dirty.is_some()||self.last_refresh.is_none_or(|last|last.elapsed()>=REFRESH)&&!self.pending&&self.gather.is_none();
         if refresh{
-            self.stop_work();self.dirty=None;self.count=Some(count);self.status=Status::Reading;
+            // View, path and profile changes already called cancel(). An
+            // ordinary rescan must not blank captions while waiting for IO.
+            self.reset_work();self.dirty=None;self.count=Some(count);self.status=Status::Reading;
+            if count==0 && thumb {self.captions.clear();self.captions.redraw();}
             if count==0{self.last_refresh=Some(Instant::now());self.status=Status::Ready{known:0,unknown:0,skipped_links:0};return None;}
             match Gather::new(&folder){Ok(gather)=>self.gather=Some(gather),Err(error)=>return self.retry(zsdesk_core::tr_format!("无法枚举目录：{error}", error=error))}
         }
@@ -211,6 +218,12 @@ impl FolderSizes{
                     let rows=self.gather.take().unwrap().rows;self.failures=0;self.rows=Arc::new(rows);
                     if enabled{self.originals=(0..self.rows.len()).map(|_|None).collect();}
                     #[cfg(test)]{self.values=vec![None;self.rows.len()];}
+                    if self.rows.is_empty() && thumb {
+                        self.captions.clear();self.captions.redraw();
+                        self.last_refresh=Some(Instant::now());
+                        self.status=Status::Ready{known:0,unknown:0,skipped_links:0};
+                        return None;
+                    }
                     if self.rows.is_empty(){self.columns=None;self.notify=None;self.watch=None;self.blocked=true;self.last_refresh=Some(Instant::now());self.status=Status::WaitingForDetails;return None;}
                     if self.worker.is_none(){match Worker::new(){Ok(worker)=>self.worker=Some(worker),Err(error)=>return self.retry(zsdesk_core::tr_format!("无法启动大小计算：{error}", error=error))}}
                     self.generation=self.generation.wrapping_add(1);self.pending=true;self.status=Status::Pending{done:0,total:self.rows.len()};
@@ -233,7 +246,7 @@ impl FolderSizes{
                             // Only real folders get captions, never the files whose
                             // size is already present in the native property store.
                             if row.is_folder {
-                                self.captions.insert(&path.join(&row.item.name),size);
+                                self.captions.insert(&path.join(&row.item.name),size,self.generation);
                             }
                         }
                         if enabled{
@@ -247,11 +260,12 @@ impl FolderSizes{
                 },
                 ResultValue::Done(error)=>{
                     self.pending=false;self.last_refresh=Some(Instant::now());
+                    if thumb {changed|=self.captions.finish(self.generation);}
                     if let Some(error)=error{return self.retry(zsdesk_core::tr_format!("大小计算未完成：{error}", error=error));}
                 }
             }
         }
-        if changed{self.order_dirty=enabled;invalidate(&view);}
+        if changed{self.order_dirty=enabled;if thumb{self.captions.redraw();}invalidate(&view);}
         if self.order_dirty&&(!self.pending||self.last_order.is_none_or(|last|last.elapsed()>=Duration::from_millis(500))){
             if let Err(error)=folder_totals::refresh_order(&view){return self.retry(zsdesk_core::tr_format!("总大小排序未完成：{error}", error=error));}
             self.order_dirty=false;self.last_order=Some(Instant::now());

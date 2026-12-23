@@ -169,12 +169,25 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     if marked{
         let drawn=slot.borrow().as_ref().unwrap().folder_sizes.captions.painted.get();
         ensure!(drawn>=2,"native thumbnail caption not painted");
-        let state=slot.borrow();
-        let sizes=&state.as_ref().unwrap().folder_sizes.captions;
-        let caption=sizes.get(&folder.join("03-folder-cyan").to_string_lossy().to_lowercase()).context("missing caption value")?;
+        let sizes=slot.borrow().as_ref().unwrap().folder_sizes.captions.clone();
+        let key=folder.join("03-folder-cyan").to_string_lossy().to_lowercase();
+        let caption=sizes.get(&key).context("missing caption value")?;
         ensure!(String::from_utf16_lossy(&caption)=="1.50 MB","nested total missing or inaccurate");
         ensure!(sizes.get(&folder.join("01-cyan.png").to_string_lossy().to_lowercase()).is_none(),"file got a folder caption");
-        println!("Icon captions painted={drawn}, dark={dark}");
+        // Force a same-view rescan with different contents. The old caption
+        // should stay visible until the new value arrives, even mid-scan.
+        fs::write(folder.join("03-folder-cyan/subfolder/size.bin"),vec![0u8;2_621_440])?;
+        slot.borrow_mut().as_mut().unwrap().folder_sizes_changed();
+        let until=Instant::now()+Duration::from_secs(12);
+        loop {
+            pump(20);
+            slot.borrow_mut().as_mut().unwrap().poll_folder_sizes_inner();
+            let current=sizes.get(&key).context("caption disappeared during refresh")?;
+            let value=String::from_utf16_lossy(&current);
+            if value=="2.50 MB"{break;}
+            ensure!(value=="1.50 MB" && Instant::now()<until,"caption not refreshed: {value}");
+        }
+        println!("Icon captions painted={drawn}, dark={dark}, 1.50 MB -> 2.50 MB without blanking");
     }
     let mut bounds=RECT::default();unsafe{GetWindowRect(owner.0,&mut bounds)}?;
     ensure!(bounds.left>screen_right&&bounds.top>screen_bottom,"test window entered the visible desktop");

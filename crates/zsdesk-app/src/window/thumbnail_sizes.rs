@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 
 #[derive(Default)]
 pub(super) struct Captions {
-    labels: RefCell<HashMap<String, Rc<[u16]>>>,
+    labels: RefCell<HashMap<String, (u64, Rc<[u16]>)>>,
     spacing: Cell<Option<(HWND, i32, i32, i32)>>,
     #[cfg(test)]
     pub painted: Cell<usize>,
@@ -42,17 +42,30 @@ impl Captions {
     pub fn clear(&self) {
         self.labels.replace(HashMap::new());
     }
-    pub fn insert(&self, path: &std::path::Path, bytes: u64) {
+    pub fn insert(&self, path: &std::path::Path, bytes: u64, generation: u64) {
         self.labels.borrow_mut().insert(
             path.to_string_lossy().to_lowercase(),
-            size_text(bytes).encode_utf16().collect::<Vec<_>>().into(),
+            (generation, size_text(bytes).encode_utf16().collect::<Vec<_>>().into()),
         );
+    }
+    // Keep the last known value during a same-view refresh. Once the worker
+    // finishes, drop entries for removed folders and unavailable totals.
+    pub fn finish(&self, generation: u64) -> bool {
+        let mut labels = self.labels.borrow_mut();
+        let before = labels.len();
+        labels.retain(|_, (seen, _)| *seen == generation);
+        before != labels.len()
+    }
+    pub fn redraw(&self) {
+        if let Some((list, ..)) = self.spacing.get() {
+            let _ = unsafe { InvalidateRect(Some(list), None, false) };
+        }
     }
     pub fn get(&self, path: &str) -> Option<Rc<[u16]>> {
         if self.spacing.get().is_none() {
             return None;
         }
-        self.labels.try_borrow().ok()?.get(path).cloned()
+        self.labels.try_borrow().ok()?.get(path).map(|(_, text)| text.clone())
     }
     pub fn detach(&self) {
         if let Some((list, _, base, applied)) = self.spacing.take() {
@@ -157,6 +170,23 @@ impl Captions {
 }
 fn spacing(list: HWND) -> i32 {
     unsafe { SendMessageW(list, LVM_GETITEMSPACING, Some(WPARAM(0)), None) }.0 as i32
+}
+
+#[test]
+fn thumbnail_refresh_prunes_only_after_replacement() {
+    let captions = Captions::default();
+    let a = std::path::Path::new("A");
+    let b = std::path::Path::new("B");
+    captions.insert(a, 10, 1);
+    captions.insert(b, 20, 1);
+    assert!(!captions.finish(1));
+    captions.insert(a, 30, 2);
+    assert_eq!(captions.labels.borrow().len(), 2);
+    assert!(captions.finish(2));
+    assert_eq!(captions.labels.borrow().len(), 1);
+    assert_eq!(String::from_utf16_lossy(&captions.labels.borrow()["a"].1), "30 B");
+    assert!(captions.finish(3));
+    assert!(captions.labels.borrow().is_empty());
 }
 
 #[test]
